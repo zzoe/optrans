@@ -6,8 +6,9 @@
 //! v0.18: 帧位置锁定 — 首次后复用 FrameLocation，跳过全屏扫描。
 //! v0.8: 高频解码错误日志增加节流。
 
+use std::collections::HashSet;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -567,6 +568,11 @@ fn run_capture_loop(
     let mut cap_count: u64 = 0;
     let mut cap_total: u64 = 0;
     let mut cap_max: u64 = 0;
+    let mut fmt_fail: u64 = 0;
+    // 同一 seq 一旦解码成功，后续重复截图不再提交解码。
+    // 撕裂/残缺的截图本来就会被 collector 丢弃（不占位），所以跳过它们不影响
+    // 成功率；省下的是重复帧占用的解码算力（实测约一半截图是同一帧）。
+    let decoded_seqs: Arc<Mutex<HashSet<u16>>> = Arc::new(Mutex::new(HashSet::new()));
     loop {
         if done.load(Ordering::SeqCst) {
             drop(tx);
@@ -591,18 +597,23 @@ fn run_capture_loop(
         cap_max = cap_max.max(cap_ms);
         if cap_count.is_multiple_of(25) {
             info!(
-                "截屏耗时: 平均 {}ms，最大 {}ms（{} 次，画面 {}x{}）",
+                "截屏耗时: 平均 {}ms，最大 {}ms（{} 次，画面 {}x{}，格式信息失败 {}/{}）",
                 cap_total / cap_count,
                 cap_max,
                 cap_count,
                 img_w,
-                img_h
+                img_h,
+                fmt_fail,
+                cap_count
             );
         }
 
         let info = match decode_format_info(&pixels, img_w, img_h, &loc) {
             Ok(i) => i,
-            Err(_) => continue,
+            Err(_) => {
+                fmt_fail += 1;
+                continue;
+            }
         };
 
         // 帧序号连续性检测（在 capture loop 中，不受线程池并发影响）
@@ -657,6 +668,14 @@ fn run_capture_loop(
                 return Ok(());
             }
             FrameType::Data | FrameType::FecParity => {
+                // 该 seq 已成功解出 → 重复截图不再占用解码线程池
+                if decoded_seqs
+                    .lock()
+                    .map(|s| s.contains(&info.frame_sequence))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
                 // 首个大载荷数据帧：几何精修（一次性修正 modules_h）
                 // 小载荷帧采样漂移不足，无法裁决，跳过并保留精修机会
                 if !geometry_refined
@@ -679,6 +698,7 @@ fn run_capture_loop(
                 let pixels_arc = Arc::new(pixels);
                 let tx_c = tx.clone();
                 let lloc = loc.clone();
+                let seq_c = Arc::clone(&decoded_seqs);
                 // M10: 背压——解码队列积压时暂停提交新任务，
                 // 防止 display loop 风暴期间任务与像素缓冲堆积。
                 while pool.queued_count() > MAX_DECODE_QUEUE {
@@ -691,6 +711,9 @@ fn run_capture_loop(
                 pool.execute(move || {
                     if let Ok(frame) = decode_frame(&pixels_arc, img_w, img_h, &lloc, &EncodingMode::Auto) {
                         if !frame.payload.is_empty() {
+                            if let Ok(mut set) = seq_c.lock() {
+                                set.insert(frame.frame_sequence);
+                            }
                             // M2: 发送失败说明 aggregator 已退出，直接结束本任务
                             let _ = tx_c.send(frame);
                         }

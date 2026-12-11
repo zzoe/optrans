@@ -26,6 +26,13 @@ pub enum Command {
         /// 本地显示器直连可用 16（帧数最少）。
         #[arg(long, default_value_t = crate::common::constants::GRAY_LEVELS_DEFAULT)]
         gray_levels: u32,
+        /// 每帧驻留毫秒数（默认 100）。远程桌面客户端画完一整屏需要时间，
+        /// 实测 3420×2224 客户区下约 79% 的截图落在绘制中途（格式信息/载荷
+        /// 撕裂），10fps 只有约 21% 的截图可用；拉到 200~300ms 可让每帧
+        /// 完整呈现，解码成功率接近 100%。本地直连显示器保持默认即可。
+        #[arg(long, default_value_t = crate::common::constants::FRAME_INTERVAL_MS,
+              value_parser = clap::value_parser!(u64).range(20..=5000))]
+        frame_interval_ms: u64,
     },
     /// 接收文件：从全屏截取视觉帧并解码复原文件
     Receive {
