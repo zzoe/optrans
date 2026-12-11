@@ -1,6 +1,8 @@
 target
 .workbuddy
 *.bmp
+# macOS AppleDouble 元数据（拷贝/同步到非 HFS+ 介质时产生）
+._*
 # 测试接收产物
 *.pdf
 *.png
