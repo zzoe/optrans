@@ -26,17 +26,23 @@ pub enum Command {
         /// 本地显示器直连可用 16（帧数最少）。
         #[arg(long, default_value_t = crate::common::constants::GRAY_LEVELS_DEFAULT)]
         gray_levels: u32,
-        /// 每帧驻留毫秒数（默认 100）。远程桌面客户端画完一整屏需要时间，
-        /// 实测 3420×2224 客户区下约 79% 的截图落在绘制中途（格式信息/载荷
-        /// 撕裂），10fps 只有约 21% 的截图可用；拉到 200~300ms 可让每帧
-        /// 完整呈现，解码成功率接近 100%。本地直连显示器保持默认即可。
+        /// 每帧驻留毫秒数（默认 200）。远程桌面客户端画完一整屏需要时间，
+        /// 实测 3420×2224 客户区下 100ms(10fps) 仅约 21% 截图可用；
+        /// 200ms 时格式信息失败 0/2500、接近 100% 可解。启用 --feedback 后
+        /// 发送端还会据此往下试探（下限约 120ms）自动逼近拐点。
+        /// 本地直连显示器可显式降到 50~100 提速。
         #[arg(long, default_value_t = crate::common::constants::FRAME_INTERVAL_MS,
               value_parser = clap::value_parser!(u64).range(20..=5000))]
         frame_interval_ms: u64,
-        /// 启用带外反馈（剪贴板重定向）：接收端回报缺口，发送端按需重传 parity。
+        /// 启用带外反馈（剪贴板重定向）：接收端回报缺口，发送端按需重传数据块。
         /// 仅 Windows 发送端支持；反馈会占用剪贴板。
         #[arg(long, default_value_t = false)]
         feedback: bool,
+        /// 每组实际发送的 FEC 校验分片数（≤64）。不指定时：启用反馈给 16，
+        /// 否则给 64。反馈模式下 ARQ 可补缺口，16 个 parity 已足够覆盖实测
+        /// 2~5 块的组缺口，却少发约 29% 的空口帧。
+        #[arg(long)]
+        fec_parity: Option<u16>,
         /// EOT 后等待反馈/重传的超时（毫秒）。默认 30000（ARQ 需多轮重传+反馈回落）。
         #[arg(long, default_value_t = 30000)]
         feedback_timeout_ms: u64,

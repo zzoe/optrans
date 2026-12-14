@@ -28,14 +28,31 @@ optrans receive --feedback
 | 子命令    | 参数       | 说明                                             |
 | --------- | ---------- | ------------------------------------------------ |
 | `send`    | `path`     | 待发送的文件路径                                 |
+| `send`    | `--frame-interval-ms` | 每帧驻留毫秒，默认 200（实测拐点）。启用反馈后会在此基础上自动下探 |
 | `send`    | `--feedback` | 启用带外反馈：速率闭环（按 quality 调帧间隔）+ 按缺失块位图 ARQ 重传数据块（仅 Windows） |
-| `send`    | `--feedback-timeout-ms` | EOT 后 ARQ 等待窗口超时，默认 30000（需要多轮重传+反馈回落） |
+| `send`    | `--fec-parity` | 每组实际发送的校验分片数（≤64）。反馈模式默认 16，盲发默认 64 |
+| `send`    | `--feedback-timeout-ms` | EOT 后 ARQ 等待窗口超时，默认 30000 |
 | `receive` | `[output]` | 输出文件路径（可选，不指定时从发送端元数据解析） |
 | `receive` | `--feedback` | 启用带外反馈：把缺口位图/链路质量/结果写入剪贴板（Windows/macOS） |
 | `receive` | `--feedback-interval` | 每 N 个新帧上报一次缺口，默认 8 |
 | `receive` | `--feedback-timeout-ms` | EOT 后等待重传至完整的超时，默认 30000 |
 
 反馈通道默认关闭（保持纯光学单向行为）。启用时占用系统剪贴板，两端需同时开启。详见 `docs/FEEDBACK_PROTOCOL.md` 与 `docs/CLIPBOARD_CHANNEL_VERIFICATION.md`。
+
+## 节拍与吞吐
+
+发送端按**固定节拍**排帧：等待时间 = 间隔 − 本帧已耗时（绘制 + DwmFlush 约 40ms），
+保证长期帧率严格等于 `1/间隔`。窗口只重绘帧图案区域，边距首帧刷黑后不再重绘，
+避免每帧整窗 10.9MB 的填充与贴图。
+
+20MB / 415 块实测（3420×2224 远程桌面，8 级灰度）：
+
+| 版本 | 帧数 | 实测耗时 | 吞吐 |
+| --- | --- | --- | --- |
+| beta.2（200ms + 全量 parity） | 671 | 161 s | 130 KB/s |
+| beta.3（节拍修正 + parity 16） | 479 | 目标 ≈ 96 s | ≈ 219 KB/s |
+
+接收端按测得帧周期对「同帧重复截图」节流，把 3.7× 过采样降到约 2×。
 
 ## 日志
 

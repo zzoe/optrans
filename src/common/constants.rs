@@ -9,8 +9,13 @@ pub const MODULE_PIXELS_DEFAULT: u32 = 4;
 /// RGBA 像素通道数
 pub(crate) const RGBA_CHANNELS: usize = 4;
 
-/// 默认帧间隔（毫秒）
-pub const FRAME_INTERVAL_MS: u64 = 100;
+/// 默认帧间隔（毫秒）。
+///
+/// 200 是远程桌面链路的实测拐点：3420×2224 客户区下 100ms(10fps) 只有约
+/// 21% 截图可用，200ms 时格式信息失败 0/2500、接近 100% 可解。
+/// 启用反馈时 RateController 还会从 200 往下试探（下限约 120），自动逼近拐点；
+/// 本地直连显示器可显式 `--frame-interval-ms 50` 提速。
+pub const FRAME_INTERVAL_MS: u64 = 200;
 
 /// 发送端编码图案四周的空白边距（像素）。
 ///

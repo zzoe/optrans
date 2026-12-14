@@ -19,7 +19,7 @@ fn main() -> OptransResult<()> {
     let cmd = cli::parse_command();
 
     match cmd {
-        Command::Send { path, gray_levels, frame_interval_ms, feedback, feedback_timeout_ms } => {
+        Command::Send { path, gray_levels, frame_interval_ms, feedback, fec_parity, feedback_timeout_ms } => {
             validate_module_pixels(constants::MODULE_PIXELS_DEFAULT)?;
             info!("发送模式");
             info!("  文件: {:?}", path);
@@ -28,14 +28,29 @@ fn main() -> OptransResult<()> {
             info!("  帧边距: {}px", constants::FRAME_MARGIN_PX_DEFAULT);
             info!("  灰度级数: {}", gray_levels);
             info!("  心跳: 启用");
+            // 每组 parity 数：显式指定优先；否则反馈模式 16，盲发模式全量 64
+            let parity = fec_parity.unwrap_or(if feedback { 16 } else { 64 });
+            info!("  每组校验分片: {}", parity);
             if feedback {
                 let cfg = optrans::platform::feedback_channel::FeedbackConfig {
                     report_interval_frames: 8,
                     wait_timeout_ms: feedback_timeout_ms,
                 };
-                optrans::sender::transmit::run_send(path, gray_levels, frame_interval_ms, Some(cfg))
+                optrans::sender::transmit::run_send(
+                    path,
+                    gray_levels,
+                    frame_interval_ms,
+                    Some(cfg),
+                    parity,
+                )
             } else {
-                optrans::sender::transmit::run_send(path, gray_levels, frame_interval_ms, None)
+                optrans::sender::transmit::run_send(
+                    path,
+                    gray_levels,
+                    frame_interval_ms,
+                    None,
+                    parity,
+                )
             }
         }
         Command::Receive { output, feedback, feedback_interval, feedback_timeout_ms } => {

@@ -196,31 +196,77 @@ impl Drop for FeedbackLink {
     }
 }
 
-/// AIMD 帧间隔控制：质量差则乘性放慢（+50%，封顶 1000ms），
-/// 质量好则加性加快（-15%，不低于用户基线）。
+/// AIMD 帧间隔控制器：质量差乘性放慢，质量好加性试探加速。
 ///
 /// 理论依据：远程桌面视频管线有固定渲染/编码吞吐上限，发送速率超过上限时
 /// 中间帧被管线合并丢弃（实测 seq 成段跳空 84/66/40 帧），丢帧是结构性的而非
 /// 随机误码——FEC/ARQ 都补不回带宽，唯一正解是把速率降到管线能完整呈现的水平。
 /// AIMD 是未知容量链路的经典收敛律（TCP 拥塞控制同族），无需预先标定上限。
-fn adapt_interval(current: u64, quality: u8, base: u64) -> u64 {
-    if quality < 70 {
-        (current.saturating_mul(3) / 2).clamp(base, 1000)
-    } else if quality > 95 {
-        ((current * 85) / 100).max(base)
-    } else {
-        current
+///
+/// 试探（probe）：连续两个高质窗口就小幅加速，逐步逼近真实拐点；
+/// 一旦某速率出现劣化，把该点记为 `floor`（+10ms 余量），此后不再下探到它以下，
+/// 避免在坏点上来回震荡。
+struct RateController {
+    interval: u64,
+    floor: u64,
+    good_windows: u8,
+}
+
+impl RateController {
+    fn new(base: u64) -> Self {
+        Self {
+            interval: base.max(20),
+            // 初始允许下探到基线的 60%（不低于 60ms）
+            floor: (base * 6 / 10).max(60),
+            good_windows: 0,
+        }
+    }
+
+    fn interval(&self) -> u64 {
+        self.interval
+    }
+
+    /// 用一份 REPORT 的 (quality, 样本量) 更新控制器；返回新间隔（若已变化）
+    fn observe(&mut self, quality: u8, samples: u16) -> Option<u64> {
+        if samples < 3 {
+            return None; // 样本太少，判断不可靠
+        }
+        let old = self.interval;
+        if quality < 70 {
+            // 劣化：把当前间隔记为不可下探的下限，并乘性放慢
+            self.floor = self.floor.max(self.interval.saturating_add(10));
+            self.interval = (self.interval.saturating_mul(3) / 2).min(1000);
+            self.good_windows = 0;
+        } else if quality > 95 {
+            self.good_windows = self.good_windows.saturating_add(1);
+            if self.good_windows >= 2 {
+                let step = (self.interval / 10).max(10);
+                self.interval = self.interval.saturating_sub(step).max(self.floor);
+                self.good_windows = 0;
+            }
+        } else {
+            self.good_windows = 0;
+        }
+        if self.interval != old {
+            Some(self.interval)
+        } else {
+            None
+        }
     }
 }
 
 /// 执行发送操作的主入口（仅 Windows：发送端需要全屏置顶窗口）
 /// `feedback`: Some = 启用带外反馈（速率闭环 + 按缺失块位图 ARQ 重传）。
+/// `parity_shards_per_group`: 每组实际发送的 parity 分片数（≤ 常量 m）。
+///   反馈模式下默认给 16：实测每组只缺 2~5 块，16 个 parity 足以覆盖，
+///   却比全量 64 个少发 48×4=192 帧（约 29% 空口时间）。
 #[cfg(target_os = "windows")]
 pub fn run_send(
     path: PathBuf,
     gray_levels: u32,
     interval_ms: u64,
     feedback: Option<crate::platform::feedback_channel::FeedbackConfig>,
+    parity_shards_per_group: u16,
 ) -> OptransResult<()> {
     let module_pixels = constants::MODULE_PIXELS_DEFAULT;
     let frame_margin = constants::FRAME_MARGIN_PX_DEFAULT;
@@ -306,10 +352,15 @@ pub fn run_send(
     // 帧计划（M10：轻量索引，帧载荷在渲染线程中惰性生成）
     let data_plan = plan_data_frames(&scan.block_sizes, max_payload_per_frame);
     let total_data_frames = data_plan.len();
-    let parity_plan = plan_parity_frames(
+    // 校验帧计划：按需截断到每组 m_eff 个（反馈模式默认 16，省大量空口）
+    let m_eff = parity_shards_per_group
+        .max(1)
+        .min(constants::FEC_PARITY_SHARDS as u16);
+    let mut parity_plan = plan_parity_frames(
         &parity_shards,
         1u16.wrapping_add(total_data_frames as u16),
     );
+    parity_plan.retain(|e| e.parity_idx < m_eff);
     // EOT seq = 1(meta) + 数据帧数 + 校验帧数（wrapping 与帧计划分配一致）
     let total_parity_frames = parity_plan.len();
     let eot_seq = 1u16
@@ -329,9 +380,11 @@ pub fn run_send(
         max_payload_per_frame
     );
     info!(
-        "开始发送: {} 数据帧 + {} 校验帧 = {} 总帧数",
+        "开始发送: {} 数据帧 + {} 校验帧（每组 {} 个 parity，上限 {}）= {} 总帧数",
         total_data_frames,
         total_parity_frames,
+        m_eff,
+        constants::FEC_PARITY_SHARDS,
         total_data_frames + total_parity_frames
     );
 
@@ -454,9 +507,13 @@ pub fn run_send(
     // display loop: 严格串行，按自适应间隔显示
     // 反馈启用时：每收到新 REPORT 用 quality 调整间隔（AIMD 速率闭环，
     // 把发送速率降到远程桌面管线能完整呈现的水平，根治结构性丢帧）
-    let mut current_interval = interval_ms;
+    //
+    // 固定节拍：等待时间 = 间隔 − 本帧已耗时。旧实现每帧先绘制（含 DwmFlush，
+    // 约 40ms）再等满 interval，实测 200ms 被拉成 240ms（慢 20%）。
+    let mut rate = RateController::new(interval_ms);
     let mut last_seen_report = 0u16;
     for pixels in render_rx.into_iter() {
+        let frame_start = std::time::Instant::now();
         if !window.process_messages() {
             info!("用户中止发送");
             return Ok(());
@@ -466,22 +523,20 @@ pub fn run_send(
             let (seq, q, missing, wt, _done) = link.peek();
             if seq != 0 && seq != last_seen_report {
                 last_seen_report = seq;
-                // 样本太小（<3 帧）不足以判断速率，跳过以免误调
-                if wt >= 3 {
-                    let next = adapt_interval(current_interval, q, interval_ms);
-                    if next != current_interval {
-                        info!(
-                            "速率闭环: 质量 {}% / 缺 {} 块 → 帧间隔 {}ms → {}ms",
-                            q, missing, current_interval, next
-                        );
-                        current_interval = next;
-                    }
+                if let Some(next) = rate.observe(q, wt) {
+                    info!(
+                        "速率闭环: 质量 {}% / 缺 {} 块 → 帧间隔 {}ms → {}ms",
+                        q, missing, rate.interval(), next
+                    );
                 }
             }
         }
 
         window.update_bitmap(&pixels);
-        if !window.wait_with_message_pump(current_interval) {
+        // 扣掉本帧已耗时，保证长期帧率 = 1/interval
+        let elapsed = frame_start.elapsed().as_millis() as u64;
+        let wait = rate.interval().saturating_sub(elapsed);
+        if !window.wait_with_message_pump(wait) {
             info!("用户中止发送");
             return Ok(());
         }
@@ -525,8 +580,7 @@ pub fn run_send(
             modules_h,
             &gray_config,
             encoding_mode_bit,
-            interval_ms,
-            current_interval,
+            &mut rate,
             eot_seq,
             &cfg,
         )?;
@@ -555,8 +609,7 @@ fn run_arq(
     modules_h: u32,
     gray_config: &GrayEncodingConfig,
     encoding_mode_bit: u8,
-    base_interval: u64,
-    mut interval: u64,
+    rate: &mut RateController,
     eot_seq: u16,
     cfg: &crate::platform::feedback_channel::FeedbackConfig,
 ) -> OptransResult<()> {
@@ -582,10 +635,17 @@ fn run_arq(
         }
 
         // 读快照
-        let (missing_blocks, done, quality, missing_count) = {
+        let (missing_blocks, done, quality, missing_count, samples, report_seq) = {
             let snap = link.snapshot();
             let g = snap.lock().unwrap();
-            (g.missing_blocks(), g.done(), g.quality(), g.missing_blocks().len())
+            (
+                g.missing_blocks(),
+                g.done(),
+                g.quality(),
+                g.missing_blocks().len(),
+                g.window_total(),
+                g.report_seq(),
+            )
         };
 
         if let Some(result) = done {
@@ -600,8 +660,14 @@ fn run_arq(
             break;
         }
 
-        // 速率闭环同样作用于重传：质量差就放慢
-        interval = adapt_interval(interval, quality, base_interval);
+        // 速率闭环同样作用于重传：劣化就放慢，连续良好就试探加速
+        if let Some(next) = rate.observe(quality, samples) {
+            info!(
+                "ARQ 速率闭环: 质量 {}% / 缺 {} 块 → 帧间隔 {}ms → {}ms",
+                quality, missing_count, rate.interval(), next
+            );
+        }
+        let interval = rate.interval();
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -682,8 +748,12 @@ fn run_arq(
                 gray_config,
                 true,
             );
+            let frame_start = Instant::now();
             window.update_bitmap(&px);
-            if !window.wait_with_message_pump(interval) {
+            // 与主循环一致的固定节拍
+            let elapsed = frame_start.elapsed().as_millis() as u64;
+            let wait = interval.saturating_sub(elapsed);
+            if !window.wait_with_message_pump(wait) {
                 info!("用户中止发送");
                 return Ok(());
             }
@@ -697,8 +767,24 @@ fn run_arq(
             );
         }
 
-        // 给接收端留时间回传新 REPORT
-        window.wait_with_message_pump(300);
+        // 等接收端回传「新一轮」REPORT 再决定下一轮：固定睡眠会对着旧缺口
+        // 重复重传同一批块，白耗空口还可能触发停滞计数。
+        let seq_before = report_seq;
+        let refresh_deadline = Instant::now() + Duration::from_millis(2500);
+        loop {
+            if !window.process_messages() {
+                info!("用户中止发送");
+                return Ok(());
+            }
+            if link.peek().0 != seq_before {
+                break; // 收到新报告
+            }
+            if Instant::now() >= refresh_deadline {
+                warn!("等待新 REPORT 超时（2.5s），继续按旧缺口处理");
+                break;
+            }
+            window.wait_with_message_pump(100);
+        }
     }
 
     Ok(())
@@ -845,6 +931,7 @@ pub fn run_send(
     _gray_levels: u32,
     _frame_interval_ms: u64,
     _feedback: Option<crate::platform::feedback_channel::FeedbackConfig>,
+    _parity_shards_per_group: u16,
 ) -> OptransResult<()> {
     Err(OptransError::UnsupportedPlatform(
         "发送端需要全屏置顶窗口，仅支持 Windows；请在 Windows 主机上执行 send",

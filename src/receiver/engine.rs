@@ -801,6 +801,10 @@ fn run_capture_loop(
     // EOT 去重：发送端 EOT 驻留期间持续显示同一帧，采集循环会反复截到它。
     // 只处理首次 EOT（join 线程池 + 灌 EOT 进 channel），后续直接跳过。
     let mut eot_seen = false;
+    // 发送端帧周期的估计值（新 seq 到达间隔的 EMA，ms）。用于同帧重复截图的节流：
+    // 实测 671 帧被截 2500 次（3.7×），截屏占空比 79%，多出来的全是同一帧的空转。
+    let mut est_interval_ms: u64 = 0;
+    let mut last_new_seq_at: Option<std::time::Instant> = None;
     // 几何精修只做一次：格式信息锚定帧底部，其 CRC 对 modules_h 量化误差
     // 几乎不敏感，定位出的 modules_h 可能偏 ±10+ 模块；首个大载荷数据帧
     // 用严格 RS 解码裁决修正，后续所有帧复用正确位置。
@@ -838,7 +842,7 @@ fn run_capture_loop(
         cap_count += 1;
         cap_total += cap_ms;
         cap_max = cap_max.max(cap_ms);
-        if cap_count.is_multiple_of(25) {
+        if cap_count.is_multiple_of(100) {
             info!(
                 "截屏耗时: 平均 {}ms，最大 {}ms（{} 次，画面 {}x{}，格式信息失败 {}/{}）",
                 cap_total / cap_count,
@@ -873,8 +877,22 @@ fn run_capture_loop(
             let seq = info.frame_sequence;
             // 链路质量：用「上一次看到的 seq」算连续性，须在更新 last_seq 前记录
             quality.record(seq, last_seq);
-            if let Some(last) = last_seq {
-                if seq != last {
+            let now_at = std::time::Instant::now();
+            let is_repeat = last_seq == Some(seq);
+            if !is_repeat {
+                // 估计发送端帧周期（相邻新 seq 间隔的 EMA）
+                if let Some(t) = last_new_seq_at {
+                    let dt = now_at.duration_since(t).as_millis() as u64;
+                    if (20..=3000).contains(&dt) {
+                        est_interval_ms = if est_interval_ms == 0 {
+                            dt
+                        } else {
+                            (est_interval_ms * 3 + dt) / 4
+                        };
+                    }
+                }
+                last_new_seq_at = Some(now_at);
+                if let Some(last) = last_seq {
                     if seq > last.wrapping_add(1) {
                         // 中间有帧未截到 → 漏帧
                         let missed = last.wrapping_add(1);
@@ -885,11 +903,16 @@ fn run_capture_loop(
                             seq.wrapping_sub(missed)
                         );
                     }
-                    last_seq = Some(seq);
                 }
-                // seq == last: 同一帧重复截到，照常送入解码（幂等），不跳过
-            } else {
                 last_seq = Some(seq);
+            }
+            // 同一帧被重复截到：按估计周期睡 1/4（上限 40ms），把 3.7× 空转降到 ~2×。
+            // 重复截图本身是必要的（首次可能撕裂），只是不必这么密。
+            if is_repeat && est_interval_ms > 0 {
+                let nap = (est_interval_ms / 4).min(40);
+                if nap > 0 {
+                    thread::sleep(std::time::Duration::from_millis(nap));
+                }
             }
         }
 

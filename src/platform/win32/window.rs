@@ -89,42 +89,56 @@ unsafe extern "system" fn wnd_proc(
                     // 尺寸校验：客户区被系统改变（DPI 切换等）时跳过绘制，
                     // 防止 SetDIBitsToDevice 以错误 stride 读越界
                     if w > 0 && h > 0 && w == ctx.width && h == ctx.height {
-                        // 构建 BITMAPINFO
-                        let bmi_header = ffi::BITMAPINFOHEADER {
-                            biSize: std::mem::size_of::<ffi::BITMAPINFOHEADER>() as ffi::DWORD,
-                            biWidth: w,
-                            biHeight: -h, // 负值 = 自上而下
-                            biPlanes: 1,
-                            biBitCount: 32,
-                            biCompression: ffi::BI_RGB,
-                            ..Default::default()
-                        };
+                        // 只 blit 脏矩形（= 帧图案区域）：边距恒为黑，
+                        // 整窗 blit 每帧要拷 2163×1260×4 ≈ 10.9MB，实测
+                        // 把 200ms 节拍拖成 240ms。顶部到下的 DIB 用
+                        // ySrc/startScan 都取脏区上边即可。
+                        let pr = ps.rcPaint;
+                        let x0 = pr.left.max(0);
+                        let y0 = pr.top.max(0);
+                        let x1 = pr.right.min(w);
+                        let y1 = pr.bottom.min(h);
+                        if x1 > x0 && y1 > y0 {
+                            let dirty_w = (x1 - x0) as ffi::DWORD;
+                            let dirty_h = (y1 - y0) as ffi::DWORD;
 
-                        let bmi = ffi::BITMAPINFO {
-                            bmiHeader: bmi_header,
-                            bmiColors: [ffi::RGBQUAD {
-                                rgbBlue: 0,
-                                rgbGreen: 0,
-                                rgbRed: 0,
-                                rgbReserved: 0,
-                            }],
-                        };
+                            // 构建 BITMAPINFO（仍描述整幅位图，保证 stride 正确）
+                            let bmi_header = ffi::BITMAPINFOHEADER {
+                                biSize: std::mem::size_of::<ffi::BITMAPINFOHEADER>() as ffi::DWORD,
+                                biWidth: w,
+                                biHeight: -h, // 负值 = 自上而下
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: ffi::BI_RGB,
+                                ..Default::default()
+                            };
 
-                        unsafe {
-                            ffi::SetDIBitsToDevice(
-                                hdc,
-                                0,
-                                0,
-                                w as ffi::DWORD,
-                                h as ffi::DWORD,
-                                0,
-                                0,
-                                0,
-                                h as ffi::UINT,
-                                ctx.bitmap_buffer.as_ptr() as *const c_void,
-                                &bmi,
-                                ffi::DIB_RGB_COLORS,
-                            );
+                            let bmi = ffi::BITMAPINFO {
+                                bmiHeader: bmi_header,
+                                bmiColors: [ffi::RGBQUAD {
+                                    rgbBlue: 0,
+                                    rgbGreen: 0,
+                                    rgbRed: 0,
+                                    rgbReserved: 0,
+                                }],
+                            };
+
+                            unsafe {
+                                ffi::SetDIBitsToDevice(
+                                    hdc,
+                                    x0,
+                                    y0,
+                                    dirty_w,
+                                    dirty_h,
+                                    x0,
+                                    y0,
+                                    y0 as ffi::UINT,
+                                    dirty_h as ffi::UINT,
+                                    ctx.bitmap_buffer.as_ptr() as *const c_void,
+                                    &bmi,
+                                    ffi::DIB_RGB_COLORS,
+                                );
+                            }
                         }
                     }
                 }
@@ -381,9 +395,8 @@ impl SenderWindow {
         let frame_h = (ctx.modules_h * ctx.module_pixels) as usize;
         let margin = ctx.frame_margin as usize;
 
-        // 清空整个缓冲区为黑色
-        ctx.bitmap_buffer.fill(0);
-
+        // 不再每帧整窗 fill(0)：边距区域创建时已清零且此后永不写入，
+        // 整窗填充是每帧 10.9MB 的无谓 memset。
         // 将帧像素逐行写入 bitmap_buffer，起始偏移 (margin, margin)
         let expected_len = frame_w * frame_h * RGBA_CHANNELS;
         let copy_len = pixels.len().min(expected_len);
@@ -421,10 +434,18 @@ impl SenderWindow {
                 ffi::SWP_NOMOVE | ffi::SWP_NOSIZE | ffi::SWP_SHOWWINDOW,
             );
             ffi::UpdateWindow(self.hwnd);
+            // 首次整窗绘制：位图缓冲创建时全零 → 整屏黑底（含边距）。
+            // 之后 update_bitmap 只失效帧区域，边距不会被再绘制，必须在这里刷黑。
+            // SAFETY: hwnd 有效；lpRect=NULL 表示整个客户区
+            ffi::InvalidateRect(self.hwnd, ptr::null(), 0);
+            ffi::UpdateWindow(self.hwnd);
         }
     }
 
-    /// 使窗口客户区无效，触发重绘，并等待像素上屏。
+    /// 使窗口客户区的「帧图案区域」无效，触发重绘，并等待像素上屏。
+    ///
+    /// 只失效帧区域而非整窗：边距在会话内恒为黑（缓冲区创建时清零、永不写），
+    /// 整窗失效会让 WM_PAINT 每帧 blit 约 10.9MB，实测把 200ms 节拍拖到 240ms。
     ///
     /// 三步保证帧已展示：
     /// 1. `InvalidateRect` + `UpdateWindow` — 同步发送 WM_PAINT，SetDIBitsToDevice 执行
@@ -433,9 +454,20 @@ impl SenderWindow {
     ///    提交到屏幕。远程桌面场景下，这保证远程桌面协议捕获到的是最新帧
     ///    而非上一帧（DWM 未合成时捕获会拿到旧内容）。
     fn invalidate(&self) {
+        // SAFETY: ctx 由 create_sized 分配且有效，未销毁前不释放
+        let ctx = unsafe { &*self.ctx };
+        let frame_w = (ctx.modules_w * ctx.module_pixels) as i32;
+        let frame_h = (ctx.modules_h * ctx.module_pixels) as i32;
+        let margin = ctx.frame_margin as i32;
+        let frame_rect = ffi::RECT {
+            left: margin,
+            top: margin,
+            right: margin + frame_w,
+            bottom: margin + frame_h,
+        };
         unsafe {
-            // 标记整个客户区为"脏"，以便 UpdateWindow 真正发送 WM_PAINT
-            ffi::InvalidateRect(self.hwnd, ptr::null(), 1);
+            // 只标记帧区域为"脏"（bErase=0，不擦背景）
+            ffi::InvalidateRect(self.hwnd, &frame_rect, 0);
             // 立即发送 WM_PAINT（跳过消息队列）
             ffi::UpdateWindow(self.hwnd);
             // 强制 GDI 立即执行所有排队的绘制命令
