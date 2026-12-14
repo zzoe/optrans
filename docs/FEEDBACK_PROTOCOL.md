@@ -1,0 +1,208 @@
+# optrans 带外反馈协议设计 (v0.1)
+
+> 背景：基于对 VMware Horizon View Client 的静态分析报告结论——厂商自己就把
+> "画面下行"与"控制上行"分通道走，并留有通用低带宽双向管道 (VChan)。
+> 本协议把 optrans 从"发送端盲发 + 固定 33% FEC"升级为闭环 Hybrid ARQ。
+
+## 1. 目标与边界
+
+**目标**：在远程桌面实测 ~40% 丢帧下，用极窄反向通道回传缺口，提高传输成功率与有效吞吐。
+
+**边界**：
+
+- 只定义协议与接入点，不含代码实现。
+- 反馈通道与物理载体解耦：假设存在一条能承载几十~几百字节、允许数百 ms~数 s 延迟、可能丢包的双向低带宽通道。载体（UDP / 串口 / 声波 FSK / 第二光通道 / Horizon 剪贴板虚拟通道）属适配层。
+- 不改变现有光学主通道的帧格式与去重语义（块级 first-write-wins）。
+
+## 2. 带宽预算：为什么必须是组级反馈
+
+以代码实测值为基准（`fec.rs` 注释中的 50549 B、README 的 200×200 modules / 16 级灰度）：
+
+| 量 | 值 | 来源 |
+| --- | --- | --- |
+| 单帧 payload | 50549 B | `fec.rs:182` 短分片注释 |
+| `block_size` | 50539 B | `transmit.rs:135`（payload − 10） |
+| 359 MB 文件块数 | ~7450 | 359×1024² / 50539 |
+| FEC 组数（k=128） | ~59 | `fec_group_count(7450)` |
+| 数据帧 + 校验帧 | ~7450 + 3776 ≈ 11226 | 1 块/帧 + 59×64 parity |
+
+三种反馈粒度对比：
+
+| 粒度 | 大小 | 300 bps 耗时 |
+| --- | --- | --- |
+| 逐帧 ACK bitmap | 11226/8 ≈ 1403 B | ~37 s |
+| 逐块 ACK bitmap | 7450/8 ≈ 931 B | ~25 s |
+| **组级 deficit（本协议）** | **59 B** | **~1.6 s** |
+
+结论：全量 bitmap 直接排除，组级 deficit 是几百 bps 下唯一实用的粒度。
+
+**理论依据（充分统计量）**：接收端只需让发送端知道"每组还差几个分片"，而非每个帧的成败。组级 deficit 是 FEC 恢复判定（已收分片数 ≥ k）的充分统计量——知道它就能决策重传，知道更多（逐帧）并不改善决策。这是信息论意义上的最小充分反馈。
+
+## 3. 协议分层
+
+```
+┌──────────────────────────────────────────┐
+│ 应用层   DONE（文件完整性确认）            │
+├──────────────────────────────────────────┤
+│ ARQ 层   REPORT（组级 deficit + CQI）      │
+│          REQUEST（可选：精确帧 NACK）      │
+│          重传调度（增量冗余）              │
+├──────────────────────────────────────────┤
+│ 会话层   HELLO / session_id / msg_seq      │
+│          CRC16 + 重发去抖                  │
+├──────────────────────────────────────────┤
+│ 载体层   UDP / 串口 / FSK 声波 / 光 / 剪贴板 │
+└──────────────────────────────────────────┘
+```
+
+## 4. 报文格式
+
+通用头（5 B）：
+
+| offset | size | field | 说明 |
+| --- | --- | --- | --- |
+| 0 | 2 | magic | `0x4F54` ("OT") |
+| 2 | 1 | type | 0x01..0x05 |
+| 3 | 1 | msg_seq | 滚动序号，抗重放/去重 |
+| 4 | 1 | flags | bit0=need_ack，余保留 |
+
+尾部：CRC16/XMODEM（2 B, LE），覆盖 header+payload。复用 `common::crc`。
+
+**0x01 REPORT**（接收端 → 发送端，核心，约 59 B）：
+
+| field | size | 说明 |
+| --- | --- | --- |
+| session_id | 4 B | `meta.sha256` 前 4 字节 |
+| report_seq | 2 B | 报告序号，LE |
+| window_ok | 2 B | 本窗口成功解码帧数 |
+| window_total | 2 B | 本窗口应收帧数 |
+| quality | 1 B | 0-100，= ok/total（即 CQI） |
+| groups_len | 1 B | 后续 deficit 条目数 |
+| deficits | groups_len × 3 B | `group_idx`(u16 LE) + `deficit`(u8) |
+
+`deficit = max(0, k − (该组已收数据分片 + 已收校验分片))`；0 不列入 groups。
+
+**0x02 REQUEST**（可选，精确帧 NACK）：`session_id`(4) + `count`(1) + `frame_seq`[count×2, LE]。
+
+**0x03 DONE**（接收端 → 发送端）：`session_id`(4) + `result`(1: 0=OK/SHA256 通过, 1=FAIL)。
+
+**0x04 HELLO**（握手）：`version`(1) + `caps`(2 bitmask: bit0=REQUEST, bit1=RATE) + `max_bps`(2, LE) + `rtt_ms`(2, LE)。
+
+**0x05 RATE**（发送端 → 接收端，可选）：`epoch`(1) + `interval_ms`(2, LE)。
+
+## 5. ARQ 策略：组级 Selective Repeat + 增量冗余
+
+采用 **Hybrid ARQ Type-II（增量冗余）** 思想，而非重传原始数据：
+
+1. 接收端在 COLLECTING 阶段周期性（每 W 帧）发 REPORT，列出 `deficit>0` 的组。
+2. 发送端收到 REPORT：对每个缺口组，从常驻内存的 `ParityShards.groups[g]` 取 parity 分片，重发 `deficit + margin` 个（margin 1~2，抗反馈滞后）。
+   - **为什么发 parity 而不是数据块**：parity 已在内存（`build_parity_shards_streaming` 结果常驻），重发零文件 IO；数据块需二次读文件。且 parity 是"增量冗余"——已收分片 + 新 parity 即可解码，重复 parity 被 `(group, parity_idx)` 去重忽略，天然幂等。
+   - 重传帧复用 `Frame::new_parity`，seq 继续全局递增（u16 回绕安全，因去重是块级）。
+3. 接收端 FEC 恢复后重算 deficit；全 0 且 SHA-256 通过 → 发 `DONE(OK)`。
+4. 发送端收到 `DONE(OK)` 才关窗口——把当前"EOT 盲驻留 1.5s"变成真正的握手确认。
+
+**可靠性**：REPORT 本身可能丢/坏。发送端 EOT 后进入 DONE-WAIT，等待接收端周期 REPORT 重发，直到 DONE 或超时上限；`msg_seq + CRC` 防重复计入。
+
+**理论依据**：Selective Repeat 只重传真正缺失的组，比 Go-Back-N 省带宽；HARQ Type-II 重传校验片而非原数据，接收端合并多次冗余共同解码，相同发送量下纠错能力强于 Type-I。均为 3GPP/802.11 标准实践。
+
+### 5.1 并发模型：状态快照，不是命令队列（关键设计决策）
+
+反馈线程与发送流水线**并行**，但反馈**不直接 push 重传任务进发送队列**——而是覆盖写一个共享缺口快照，发送循环在检查点主动读取。原因：
+
+- 若用 FIFO 命令队列：同一组会被多条 REPORT 重复入队（浪费带宽），且丢一条 REPORT 就漏一次重传（加深实时性依赖）——与设计目标相反。
+- 用状态快照：REPORT 是"当前还缺哪些组"的**全量状态**而非"请重传第 N 组"的命令。重复 / 乱序 / 晚到 / 丢失都无害，只取最新一份。这才真正把反馈从同步依赖解耦成异步信号。
+
+数据结构：`Arc<Mutex<FeedbackState>>`，`FeedbackState { report_seq, deficits: HashMap<group_idx, deficit>, quality, done }`。
+
+- **反馈线程**（新增）：独立阻塞在载体 recv（剪贴板轮询 / socket），解析 REPORT → CRC 校验 → 校验 `report_seq` 单调（丢弃过时快照）→ 覆盖写快照。不碰渲染/显示。
+- **渲染线程**（现有）：读快照决定重发哪些 parity 组；parity 常驻内存，零 IO。
+- **display loop**（现有）：串行显示的检查点（发完 parity 进入 DONE_WAIT 后每轮）读快照。
+
+**为什么契合剪贴板**：剪贴板是全局单例、写入覆盖的状态通道，天然只适合状态语义；塞命令队列会丢中间态。**降低实时性依赖**正是这个转换——反馈延迟不再等于吞吐损失，反馈丢失不再不可恢复。
+
+**过时快照防护**：每条 REPORT 带 `report_seq`；快照只接受严格大于当前 seq 的更新。接收端 deficit 只会随恢复单调下降，因此旧 seq 的缺口更大，若误用会导致重传已恢复的组。
+
+### 5.2 检查点策略
+
+重传帧不插入正常帧序列中间（避免打乱 seq 顺序、干扰接收端缺口判定），而是集中在两个检查点：
+- **EOT 之前**：若此时快照已有缺口，先重传一轮再发 EOT。
+- **DONE_WAIT 期间**（原 EOT 驻留窗口）：每轮读快照，有缺口则重传，直到快照清空（全组 deficit=0）或收到 DONE / 超时上限。
+
+这样反馈不需要"恰好在某一帧到达"——只要在 DONE_WAIT 窗口结束前抵达即可，窗口时长即反馈的实时性预算。
+
+## 6. 链路自适应（Link Adaptation）
+
+`REPORT.quality` 即 CQI，类比无线系统 CQI→MCS 映射：
+
+| quality | 发送端动作 | 接收端需知晓？ |
+| --- | --- | --- |
+| < 50 | `interval_ms ×2`，重传轮数上限提高 | 否 |
+| 50–80 | 维持，deficit 驱动按需重传 | 否 |
+| > 95 | `interval_ms` 回落，减少冗余重传 | 否 |
+
+**关键约束**：不中途改 `gray_levels` / `module_pixels` / `fec_m`。
+
+- `FormatInfo` 仅 1 bit `encoding_mode_bit`，接收端无法区分 8/16 级灰度，改 levels 会用错阈值。
+- `fec_k/fec_m` 固化在 meta 帧，改了要重发 meta 并重置所有组状态。
+- 保守方案：自适应只调"时间维度"（帧间隔、重传轮数），不动"编码维度"。若要支持编码自适应，需扩展 `FormatInfo` 加 `gray_levels` 字段——列为后续演进。
+
+**理论依据**：只调接收端无需重新同步的参数，可避免控制面开销；时间分集（拉长帧驻留）是抵抗突发丢帧最直接的手段，不需改编码参数。
+
+## 7. 状态机
+
+发送端：
+
+```
+IDLE → SENDING → DONE_WAIT → [REPORT] → RETRANSMIT → SENDING
+                     │                                  │
+                     ├─ [DONE OK] → CLOSE ← [DONE FAIL] ┘
+                     └─ [timeout] → CLOSE（降级：接受只靠 FEC 的结果）
+```
+
+接收端：
+
+```
+WAIT_META → COLLECTING ⇄ [周期 REPORT] → VERIFY → [DONE OK/FAIL]
+                  └─ [FEC 不可恢复] → REQUEST → COLLECTING
+```
+
+**降级路径**：反馈通道不可用时自动退化为当前纯 FEC 盲发，行为与今天完全一致。闭环是增强，不是依赖——这是硬约束。
+
+## 8. 与现有代码的对接点
+
+| 文件 | 改动 |
+| --- | --- |
+| `common/types.rs` | 新增 `FeedbackMsg` / `FeedbackType` / `DeficitEntry` |
+| `common/crc.rs` | 复用现有 CRC16（无需改） |
+| `common/feedback.rs` | 新建：报文编解码、session_id 提取、校验 |
+| `receiver/collect.rs` | 新增 `group_deficits()`：复用 `try_fec_recover` 的分片计数逻辑算每组缺口 |
+| `receiver/engine.rs` | aggregator 每 W 帧发 REPORT；SHA-256 通过后发 DONE |
+| `sender/transmit.rs` | EOT 后进入 DONE_WAIT 循环；按 REPORT 重发 parity；收到 DONE 才关窗 |
+| `platform/win32/*` | 载体适配（UDP / 命名管道 / 剪贴板）的 send/recv trait |
+
+**现成可复用**：`ParityShards` 常驻内存 → 重发零 IO；块级 first-write-wins → 重传帧天然幂等；CRC16 模块 → 反馈校验现成。
+
+## 9. 理论依据汇总
+
+| 设计 | 依据 |
+| --- | --- |
+| 组级 deficit 反馈 | 充分统计量：FEC 恢复只需"已收分片数 ≥ k" |
+| NACK-only | Selective Repeat，低错误率下效率远高于 ACK 全量 |
+| 重 parity 而非数据 | HARQ Type-II 增量冗余 + 零 IO + 幂等 |
+| quality → 间隔 | 链路自适应 CQI/MCS + 时间分集 |
+| 反馈 CRC + seq | 反馈信道不可靠，同主通道需校验 |
+| 降级到纯 FEC | 闭环是增强非依赖，保证可用性下限 |
+
+## 10. 分阶段落地
+
+- **P0 最小闭环**：REPORT + DONE + 组级 parity 重传，把"盲发"变成"确认发"，不改编码参数。
+- **P1**：自适应（quality→interval）、REQUEST 精确帧 NACK。
+- **P2**：载体适配（剪贴板虚拟通道 / 声波 / 串口）、HELLO 能力协商。
+- **P3**：扩展 `FormatInfo` 支持编码参数自适应。
+
+## 11. 未决问题
+
+- 反馈载体由实际物理隔离程度决定；协议与载体解耦，不影响 P0。
+- W（REPORT 周期，单位帧）与 margin 需按实测 RTT/丢帧标定——不拍脑袋，P0 后做对照实验（开环 vs 闭环有效吞吐）。
+- `msg_seq` 8 bit 在高反馈频率下会回绕，靠 CRC + session_id 联合去重，需压测。
+- 359MB / 40% 丢帧的端到端收益无实测基线，建议 P0 后量化。

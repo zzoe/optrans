@@ -10,3 +10,4 @@ pub mod ffi;
 pub mod helpers;
 pub mod capture;
 pub mod window;
+pub mod clipboard;

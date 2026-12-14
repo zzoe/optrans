@@ -20,7 +20,7 @@ fn main() -> OptransResult<()> {
     let cmd = cli::parse_command();
 
     match cmd {
-        Command::Send { path, gray_levels, frame_interval_ms } => {
+        Command::Send { path, gray_levels, frame_interval_ms, feedback, feedback_timeout_ms } => {
             validate_module_pixels(constants::MODULE_PIXELS_DEFAULT)?;
             info!("发送模式");
             info!("  文件: {:?}", path);
@@ -29,9 +29,17 @@ fn main() -> OptransResult<()> {
             info!("  帧边距: {}px", constants::FRAME_MARGIN_PX_DEFAULT);
             info!("  灰度级数: {}", gray_levels);
             info!("  心跳: 启用");
-            optrans::sender::transmit::run_send(path, gray_levels, frame_interval_ms)
+            if feedback {
+                let cfg = optrans::platform::feedback_channel::FeedbackConfig {
+                    report_interval_frames: 8,
+                    wait_timeout_ms: feedback_timeout_ms,
+                };
+                optrans::sender::transmit::run_send(path, gray_levels, frame_interval_ms, Some(cfg))
+            } else {
+                optrans::sender::transmit::run_send(path, gray_levels, frame_interval_ms, None)
+            }
         }
-        Command::Receive { output } => {
+        Command::Receive { output, feedback, feedback_interval, feedback_timeout_ms } => {
             validate_module_pixels(constants::MODULE_PIXELS_DEFAULT)?;
             info!("接收模式");
             match &output {
@@ -39,7 +47,15 @@ fn main() -> OptransResult<()> {
                 None => info!("  输出: <从发送端元数据解析>"),
             }
             info!("  模块像素: {}", constants::MODULE_PIXELS_DEFAULT);
-            optrans::receiver::engine::run_receive(output)
+            let fb = if feedback {
+                Some(optrans::platform::feedback_channel::FeedbackConfig {
+                    report_interval_frames: feedback_interval,
+                    wait_timeout_ms: feedback_timeout_ms,
+                })
+            } else {
+                None
+            };
+            optrans::receiver::engine::run_receive(output, fb)
         }
     }
 }

@@ -32,11 +32,20 @@ use crate::receiver::reassemble::FileAssembler;
 const MAX_DECODE_QUEUE: usize = 8;
 
 /// 执行接收操作的主入口（v0.19: 流水线架构）
-pub fn run_receive(output: Option<std::path::PathBuf>) -> OptransResult<()> {
+///
+/// `feedback`: 带外反馈配置。None = 关闭（旧行为，EOT 立即 finalize）；
+/// Some = 启用闭环，EOT 后进入等待窗口接收重传。
+pub fn run_receive(
+    output: Option<std::path::PathBuf>,
+    feedback: Option<crate::platform::feedback_channel::FeedbackConfig>,
+) -> OptransResult<()> {
     info!("开始接收...");
     info!("截屏模式: 全屏（Ctrl+C 退出）");
     info!("定位模式: 全屏扫描 → 帧锁定");
     info!("流水线: capture → decode线程池 → aggregator");
+    if feedback.is_some() {
+        info!("带外反馈: 启用（剪贴板回报缺口 + EOT 后等待重传）");
+    }
     info!("正在扫描屏幕，等待发送端信号...");
 
     // ── channel ──
@@ -50,13 +59,16 @@ pub fn run_receive(output: Option<std::path::PathBuf>) -> OptransResult<()> {
     // M2: DoneGuard 保证 aggregator 无论正常返回还是 panic，done 都会被置位，
     // 否则 capture loop 会在 aggregator 消失后无限截屏。
     let done_clone = Arc::clone(&done);
+    let fb_clone = feedback.clone();
     let aggregator = thread::spawn(move || {
         let _guard = DoneGuard(done_clone);
-        run_aggregator(rx, shared_output)
+        run_aggregator(rx, shared_output, fb_clone)
     });
 
     // ── capture 循环 ──
-    let result = run_capture_loop(tx, &done);
+    // feedback 模式下 EOT 后继续截屏接收重传，直到 done 置位
+    let keep_after_eot = feedback.is_some();
+    let result = run_capture_loop(tx, &done, keep_after_eot);
 
     // ── 等 aggregator 结束 ──
     match aggregator.join() {
@@ -85,8 +97,18 @@ impl Drop for DoneGuard {
 fn run_aggregator(
     rx: mpsc::Receiver<DecodedFrame>,
     output_path: Option<std::path::PathBuf>,
+    feedback: Option<crate::platform::feedback_channel::FeedbackConfig>,
 ) -> OptransResult<()> {
     let mut collector = FrameCollector::new();
+
+    // 带外反馈：构造 reporter（session_id 在第一份 REPORT 时从 meta 派生）
+    let mut reporter_opt: Option<crate::receiver::reporter::FeedbackReporter<dyn crate::platform::feedback_channel::FeedbackChannel + Send>> =
+        None;
+    let fb_config = feedback.clone();
+    // 窗口内成功/应收帧计数（供 REPORT.quality）
+    let mut window_ok: u16 = 0;
+    let mut window_total: u16 = 0;
+    let mut frames_since_report: usize = 0;
 
     loop {
         match rx.recv() {
@@ -96,11 +118,8 @@ fn run_aggregator(
                         if meta.fec_enabled() {
                             info!(
                                 "✅ 检测到发送端！文件: {} ({} bytes, {} 块, FEC k={} m={})",
-                                meta.file_name,
-                                meta.file_size,
-                                meta.total_blocks,
-                                meta.fec_k,
-                                meta.fec_m
+                                meta.file_name, meta.file_size, meta.total_blocks,
+                                meta.fec_k, meta.fec_m
                             );
                         } else {
                             info!(
@@ -108,28 +127,45 @@ fn run_aggregator(
                                 meta.file_name, meta.file_size, meta.total_blocks
                             );
                         }
+                        // 反馈启用：绑定 session_id 构造 reporter
+                        if let (Some(cfg), Some(sid)) = (&fb_config, collector.session_id()) {
+                            let ch: Box<dyn crate::platform::feedback_channel::FeedbackChannel + Send> =
+                                Box::new(crate::platform::feedback_channel::ClipboardChannel::default_for_platform());
+                            reporter_opt = Some(crate::receiver::reporter::FeedbackReporter::new(ch, sid));
+                            let _ = cfg;
+                            info!("反馈通道就绪，session_id=0x{:08X}", sid);
+                        }
                     }
                     Ok(IngestResult::NewBlock(idx)) => {
                         let total = collector.meta().map(|m| m.total_blocks).unwrap_or(0);
                         let received = collector.blocks_received();
                         info!(
                             "数据块 #{}, 进度: {}/{} ({:.0}%)",
-                            idx,
-                            received,
-                            total,
-                            if total > 0 {
-                                received as f64 / total as f64 * 100.0
-                            } else {
-                                0.0
-                            }
+                            idx, received, total,
+                            if total > 0 { received as f64 / total as f64 * 100.0 } else { 0.0 }
                         );
+                        window_ok = window_ok.wrapping_add(1);
+                        window_total = window_total.wrapping_add(1);
+                        frames_since_report += 1;
                     }
                     Ok(IngestResult::NewParity(g, p)) => {
                         info!("FEC 校验分片 组={} 序号={}", g, p);
+                        window_total = window_total.wrapping_add(1);
+                        frames_since_report += 1;
                     }
                     Ok(IngestResult::EotReceived) => {
                         info!("收到 EOT 信号");
-                        return finalize_transfer(collector, output_path);
+                        if reporter_opt.is_none() {
+                            return finalize_transfer(collector, output_path);
+                        }
+                        // 闭环：先写最终缺口快照，再进入等待窗口收重传
+                        let cfg = fb_config.as_ref().unwrap();
+                        if let Some(r) = reporter_opt.as_mut() {
+                            let _ = r.report(&collector, window_ok, window_total);
+                        }
+                        return wait_and_finalize(
+                            rx, collector, output_path, reporter_opt.as_mut(), cfg,
+                        );
                     }
                     // Duplicate：该块/分片早已摄入（重复截取或重传帧），幂等跳过
                     Ok(IngestResult::Duplicate) => { /* skip */ }
@@ -141,6 +177,20 @@ fn run_aggregator(
                         warn!("帧处理失败: {}", e);
                     }
                 }
+                // 帧驱动周期上报缺口快照
+                if let Some(cfg) = &fb_config {
+                    let interval = cfg.report_interval_frames.max(1);
+                    if frames_since_report >= interval {
+                        if let Some(r) = reporter_opt.as_mut() {
+                            if let Err(e) = r.report(&collector, window_ok, window_total) {
+                                warn!("写入反馈 REPORT 失败: {}", e);
+                            }
+                        }
+                        frames_since_report = 0;
+                        window_ok = 0;
+                        window_total = 0;
+                    }
+                }
             }
             Err(mpsc::RecvError) => {
                 warn!("sender 通道关闭，flush 缓冲区...");
@@ -148,6 +198,89 @@ fn run_aggregator(
                     return Err(OptransError::FrameDecode(
                         "未收到元数据帧，无法重组文件".into(),
                     ));
+                }
+                return finalize_transfer(collector, output_path);
+            }
+        }
+    }
+}
+
+/// EOT 后的确认等待窗口：继续接收重传帧，直到缺口清零或超时。
+///
+/// 文件完整性由接收端自主判定（collector.is_complete + SHA-256），
+/// 判定成功后写 DONE(OK)；超时仍有缺口则写 DONE(Fail) 并尽力 finalize。
+fn wait_and_finalize(
+    rx: mpsc::Receiver<DecodedFrame>,
+    mut collector: FrameCollector,
+    output_path: Option<std::path::PathBuf>,
+    mut reporter: Option<&mut crate::receiver::reporter::FeedbackReporter<dyn crate::platform::feedback_channel::FeedbackChannel + Send>>,
+    cfg: &crate::platform::feedback_channel::FeedbackConfig,
+) -> OptransResult<()> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_millis(cfg.wait_timeout_ms);
+    let mut last_report = Instant::now();
+
+    loop {
+        // 判定口径与反馈一致：各 FEC 组缺口清零（含 FEC 可恢复）即视为可完成。
+        // 用 is_complete()（数据块全到齐）会与 group_deficits（FEC 口径）不一致：
+        // 已收分片 ≥ k 可恢复但数据块未全到齐时，缺口为空却 is_complete=false，
+        // 接收端会白等到超时。
+        // 启用 FEC：以 group_deficits 为准（FEC 口径）；未启用 FEC：以 is_complete 为准。
+        let fec_on = collector.meta().map(|m| m.fec_enabled()).unwrap_or(false);
+        let ready = if fec_on {
+            collector.group_deficits().is_empty()
+        } else {
+            collector.is_complete()
+        };
+        if ready {
+            info!("✅ 缺口已清零（FEC={}），文件可恢复", fec_on);
+            if let Some(r) = reporter.as_deref_mut() {
+                let _ = r.done(crate::common::feedback::DoneResult::Ok);
+            }
+            // 先做 FEC 恢复再 finalize（finalize_transfer 内部也会尝试，
+            // 但这里显式恢复可让 is_complete 判断与日志一致）
+            let _ = collector.try_fec_recover();
+            return finalize_transfer(collector, output_path);
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            warn!("反馈等待窗口超时，缺口未清零，尽力 finalize");
+            if let Some(r) = reporter.as_deref_mut() {
+                let _ = r.done(crate::common::feedback::DoneResult::Fail);
+            }
+            return finalize_transfer(collector, output_path);
+        }
+
+        // 周期性重发缺口快照（发送端可能重放/丢失，状态快照幂等）
+        if last_report.elapsed() >= Duration::from_millis(300) {
+            if let Some(r) = reporter.as_deref_mut() {
+                let _ = r.report(&collector, 0, 0);
+            }
+            last_report = Instant::now();
+        }
+
+        // 非阻塞收帧：重传的 parity/data 帧继续由 collector 幂等摄入
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(frame) => {
+                match collector.ingest(frame) {
+                    Ok(IngestResult::NewBlock(idx)) => {
+                        info!("重传数据块 #{} 已收到", idx);
+                    }
+                    Ok(IngestResult::NewParity(g, p)) => {
+                        info!("重传校验分片 组={} 序号={} 已收到", g, p);
+                        // 每收到一个重传分片就尝试 FEC 恢复，可能直接补齐缺口
+                        let _ = collector.try_fec_recover();
+                    }
+                    Ok(IngestResult::EotReceived) => { /* 重复 EOT，忽略 */ }
+                    _ => {}
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => { /* 继续等待 */ }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                warn!("反馈等待期间通道关闭，尽力 finalize");
+                if let Some(r) = reporter.as_deref_mut() {
+                    let _ = r.done(crate::common::feedback::DoneResult::Fail);
                 }
                 return finalize_transfer(collector, output_path);
             }
@@ -358,6 +491,7 @@ fn warn_no_signal(start: std::time::Instant, last_warn: &mut Option<std::time::I
 fn run_capture_loop(
     tx: mpsc::Sender<DecodedFrame>,
     done: &AtomicBool,
+    keep_after_eot: bool,
 ) -> OptransResult<()> {
     let pool = threadpool::ThreadPool::new(2);
 
@@ -664,8 +798,16 @@ fn run_capture_loop(
                     payload: Vec::new(),
                     encoding_mode: EncodingMode::Binary,
                 });
-                drop(tx);
-                return Ok(());
+                if !keep_after_eot {
+                    drop(tx);
+                    return Ok(());
+                }
+                // 闭环：EOT 后继续截屏接收重传帧。此处不 drop tx、不 return，
+                // 由 done（aggregator 收口时 DoneGuard 置位）终止循环。
+                info!("反馈模式：EOT 后继续截屏，等待重传帧（最多到等待窗口超时）...");
+                // 重置漏帧跟踪：重传帧 seq 可能回绕或不连续，避免误报告警
+                last_seq = None;
+                continue;
             }
             FrameType::Data | FrameType::FecParity => {
                 // 该 seq 已成功解出 → 重复截图不再占用解码线程池

@@ -13,6 +13,7 @@
 #![cfg_attr(not(target_os = "windows"), allow(dead_code, unused_imports, unused_variables))]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 
 use crate::common::constants;
@@ -97,8 +98,15 @@ fn frame_capacity_for_modules(
 }
 
 /// 执行发送操作的主入口（仅 Windows：发送端需要全屏置顶窗口）
+///
+/// `feedback`: Some = 启用带外反馈（读剪贴板缺口快照，EOT 后按需重传 parity）。
 #[cfg(target_os = "windows")]
-pub fn run_send(path: PathBuf, gray_levels: u32, interval_ms: u64) -> OptransResult<()> {
+pub fn run_send(
+    path: PathBuf,
+    gray_levels: u32,
+    interval_ms: u64,
+    feedback: Option<crate::platform::feedback_channel::FeedbackConfig>,
+) -> OptransResult<()> {
     let module_pixels = constants::MODULE_PIXELS_DEFAULT;
     let frame_margin = constants::FRAME_MARGIN_PX_DEFAULT;
     let enable_heartbeat = true;
@@ -159,7 +167,12 @@ pub fn run_send(path: PathBuf, gray_levels: u32, interval_ms: u64) -> OptransRes
     );
 
     // 3. 块级 FEC 编码（M10：逐组第二遍读取块数据，仅校验分片常驻）
-    let parity_shards = build_parity_shards_streaming(Path::new(&path), &scan, block_size)?;
+    // Arc 共享：渲染线程发正常 parity 帧、主显示线程 EOT 后按需重传，都要读它。
+    let parity_shards = Arc::new(build_parity_shards_streaming(
+        Path::new(&path),
+        &scan,
+        block_size,
+    )?);
 
     // 4. 构建 MetaPayload（含 FEC 参数）
     let meta = MetaPayload {
@@ -244,7 +257,7 @@ pub fn run_send(path: PathBuf, gray_levels: u32, interval_ms: u64) -> OptransRes
 
     let render_gray = gray_config.clone();
     let render_path = path.clone();
-    let render_parity = parity_shards;
+    let render_parity = Arc::clone(&parity_shards);
     thread::spawn(move || {
         let emit = |frame: &Frame| -> bool {
             let pixels = render_frame_default(
@@ -350,15 +363,193 @@ pub fn run_send(path: PathBuf, gray_levels: u32, interval_ms: u64) -> OptransRes
 
     // EOT 帧驻留，确保接收端有充足时间检测
     info!("EOT 帧驻留 {}ms，等待接收端确认...", EOT_DWELL_MS);
-    window.wait_with_message_pump(EOT_DWELL_MS);
-    info!("发送完成，窗口即将关闭");
+    if !window.wait_with_message_pump(EOT_DWELL_MS) {
+        info!("用户中止发送");
+        return Ok(());
+    }
 
+    // ── 带外反馈：DONE_WAIT + 按需重传 ──
+    if let Some(cfg) = feedback {
+        run_done_wait(
+            &mut window,
+            &parity_shards,
+            module_pixels,
+            modules_w,
+            modules_h,
+            &            gray_config,
+            encoding_mode_bit,
+            total_blocks,
+            interval_ms,
+            eot_seq,
+            &cfg,
+        )?;
+    }
+
+    info!("发送完成，窗口即将关闭");
+    Ok(())
+}
+
+/// EOT 后的确认等待循环（Windows 发送端，带反馈时调用）
+///
+/// 反馈线程独立读剪贴板 REPORT → 更新共享快照（纯状态，主循环不阻塞）。
+/// 主显示线程在检查点读快照：有缺口则从常驻 parity 渲染重传帧显示；
+/// 收到 DONE 或超时收口。重传帧在 EOT 之后显示，正落在接收端等待窗口内。
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn run_done_wait(
+    window: &mut SenderWindow,
+    parity_shards: &Arc<ParityShards>,
+    module_pixels: u32,
+    modules_w: u32,
+    modules_h: u32,
+    gray_config: &GrayEncodingConfig,
+    encoding_mode_bit: u8,
+    total_blocks: u32,
+    interval_ms: u64,
+    eot_seq: u16,
+    cfg: &crate::platform::feedback_channel::FeedbackConfig,
+) -> OptransResult<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use crate::common::feedback::{DoneResult, FeedbackMsg, FeedbackSnapshot};
+    use crate::platform::feedback_channel::FeedbackChannel;
+
+    let snapshot = Arc::new(std::sync::Mutex::new(FeedbackSnapshot::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // ── 反馈线程：只读剪贴板，覆盖写快照（不碰渲染/显示）──
+    let fb_stop = Arc::clone(&stop);
+    let fb_snapshot = Arc::clone(&snapshot);
+    let feedback_thread = thread::spawn(move || {
+        let channel = crate::platform::feedback_channel::ClipboardChannel::default_for_platform();
+        let mut last_seq_seen: Option<u16> = None;
+        while !fb_stop.load(Ordering::SeqCst) {
+            match channel.try_recv() {
+                Ok(Some(msg)) => {
+                    // 去重：同一 report_seq 的重复扫描不重复处理（快照 ingest 本身也幂等）
+                    let is_dup = matches!(&msg, FeedbackMsg::Report { report_seq, .. }
+                        if last_seq_seen == Some(*report_seq));
+                    let mut snap = fb_snapshot.lock().unwrap();
+                    if !is_dup && snap.ingest(&msg) {
+                        if let FeedbackMsg::Report { report_seq, .. } = &msg {
+                            last_seq_seen = Some(*report_seq);
+                        }
+                        debug!("反馈已更新: seq={:?} 缺口组={} done={:?}",
+                            snap.report_seq(), snap.deficits().len(), snap.done());
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {} // 剪贴板瞬时不可用，忽略
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(cfg.wait_timeout_ms);
+    let mut last_retransmit: Option<Instant> = None;
+    // 重传帧 seq 从 EOT 之后递增：接收端按 seq 去重跳过重复截图，
+    // 固定 seq 会让第二轮重传被误判为重复而跳过。块级去重保证内容幂等。
+    let mut retransmit_seq = eot_seq.wrapping_add(1);
+
+    loop {
+        if !window.process_messages() {
+            info!("用户中止发送");
+            stop.store(true, Ordering::SeqCst);
+            let _ = feedback_thread.join();
+            return Ok(());
+        }
+
+        // 读快照判定
+        let (deficits, done, quality) = {
+            let snap = snapshot.lock().unwrap();
+            (
+                snap.deficits().to_vec(),
+                snap.done(),
+                snap.quality(),
+            )
+        };
+
+        // 收到明确结果 → 收口
+        if let Some(result) = done {
+            match result {
+                DoneResult::Ok => info!("✅ 收到接收端 DONE(OK)，传输确认成功"),
+                DoneResult::Fail => warn!("接收端 DONE(FAIL)，传输未完全成功"),
+            }
+            break;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            warn!("DONE_WAIT 超时，未收到确认（quality={}），按现状收口", quality);
+            break;
+        }
+
+        // 有缺口 → 重传一轮 parity（节流：至少间隔 interval_ms，避免刷屏）
+        let cool_down = Duration::from_millis(interval_ms.max(20) * 2);
+        let can_retransmit = last_retransmit
+            .map(|t| t.elapsed() >= cool_down)
+            .unwrap_or(true);
+        if !deficits.is_empty() && can_retransmit {
+            let mut sent = 0usize;
+            for d in &deficits {
+                let g = d.group_idx as usize;
+                if g >= parity_shards.groups.len() {
+                    continue;
+                }
+                // 重发该组全部 parity（接收端按 (group,parity_idx) 幂等去重）
+                for (p_idx, shard) in parity_shards.groups[g].iter().enumerate() {
+                    retransmit_seq = retransmit_seq.wrapping_add(1);
+                    let frame = match Frame::new_parity(
+                        retransmit_seq, // 递增 seq：接收端按 seq 跳过重复截图，固定值会误跳过后续重传
+                        d.group_idx,
+                        p_idx as u16,
+                        total_blocks,
+                        shard,
+                        encoding_mode_bit,
+                    ) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            warn!("构建重传 parity 帧失败: {}", e);
+                            continue;
+                        }
+                    };
+                    let px = render_frame_default(
+                        &frame, module_pixels, modules_w, modules_h, gray_config, false,
+                    );
+                    window.update_bitmap(&px);
+                    if !window.wait_with_message_pump(interval_ms) {
+                        info!("用户中止发送");
+                        stop.store(true, Ordering::SeqCst);
+                        let _ = feedback_thread.join();
+                        return Ok(());
+                    }
+                    sent += 1;
+                }
+            }
+            if sent > 0 {
+                info!("按需重传 {} 个 parity 帧（缺口组 {:?}）", sent,
+                    deficits.iter().map(|d| d.group_idx).collect::<Vec<_>>());
+            }
+            last_retransmit = Some(Instant::now());
+        } else {
+            window.wait_with_message_pump(interval_ms.min(100));
+        }
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = feedback_thread.join();
     Ok(())
 }
 
 /// 发送端存根：非 Windows 平台不支持发送（需要全屏置顶窗口）
 #[cfg(not(target_os = "windows"))]
-pub fn run_send(_path: PathBuf, _gray_levels: u32, _frame_interval_ms: u64) -> OptransResult<()> {
+pub fn run_send(
+    _path: PathBuf,
+    _gray_levels: u32,
+    _frame_interval_ms: u64,
+    _feedback: Option<crate::platform::feedback_channel::FeedbackConfig>,
+) -> OptransResult<()> {
     Err(OptransError::UnsupportedPlatform(
         "发送端需要全屏置顶窗口，仅支持 Windows；请在 Windows 主机上执行 send",
     ))

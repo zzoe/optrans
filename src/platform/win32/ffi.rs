@@ -29,6 +29,8 @@ pub type HCURSOR = isize;
 pub type HBRUSH = isize;
 /// GDI 对象句柄（通用）
 pub type HGDIOBJ = isize;
+/// 全局内存/剪贴板句柄
+pub type HANDLE = isize;
 /// 消息参数
 pub type LPARAM = isize;
 /// 消息参数

@@ -16,6 +16,11 @@ optrans send ./file.bin
 
 # 接收文件（输出路径可选）
 optrans receive [./output.bin]
+
+# 带外反馈（闭环 ARQ）：两端都加 --feedback
+# 发送端在 Horizon 远程 VM 内运行，接收端在本机：
+optrans send ./file.bin --feedback
+optrans receive --feedback
 ```
 
 ## 命令行参数
@@ -23,7 +28,14 @@ optrans receive [./output.bin]
 | 子命令    | 参数       | 说明                                             |
 | --------- | ---------- | ------------------------------------------------ |
 | `send`    | `path`     | 待发送的文件路径                                 |
+| `send`    | `--feedback` | 启用带外反馈：读剪贴板缺口快照，EOT 后按需重传 parity（仅 Windows） |
+| `send`    | `--feedback-timeout-ms` | EOT 后等待确认的超时，默认 15000 |
 | `receive` | `[output]` | 输出文件路径（可选，不指定时从发送端元数据解析） |
+| `receive` | `--feedback` | 启用带外反馈：把缺口/结果写入剪贴板（Windows/macOS） |
+| `receive` | `--feedback-interval` | 每 N 个新帧上报一次缺口，默认 8 |
+| `receive` | `--feedback-timeout-ms` | EOT 后等待重传至完整的超时，默认 15000 |
+
+反馈通道默认关闭（保持纯光学单向行为）。启用时占用系统剪贴板，两端需同时开启。详见 `docs/FEEDBACK_PROTOCOL.md` 与 `docs/CLIPBOARD_CHANNEL_VERIFICATION.md`。
 
 所有调优参数均为程序内部常量，可在 `src/common/constants.rs` 中调整。
 
@@ -164,6 +176,21 @@ optrans receive [./output.bin]
 ### 心跳机制
 
 帧右下角注入 2×2 像素的心跳块，帧序号决定灰度值循环（基准 128 ± 1），用于接收端同步检测。
+
+### 带外反馈通道（可选，闭环 ARQ）
+
+默认纯光学单向。两端启用 `--feedback` 后，借用 Horizon 剪贴板重定向
+（MKS VChan 上的 Clipboard 插件）建立一条极窄反向通道：
+
+- **接收端**每 N 帧把各 FEC 组缺口（组号 + 还差几个分片，约几十字节）编码成
+  base64 文本写入剪贴板；数据完整后写 `DONE(OK)`。
+- **发送端**独立线程读剪贴板、更新共享缺口快照（状态语义：重复/乱序/丢失都无害，
+  只取最新 seq）；EOT 驻留后进入 DONE_WAIT，按快照用常驻 parity 分片渲染重传帧，
+  收到 DONE 或超时收口。
+
+反馈只说"哪里缺"，补的数据仍走高带宽光学主通道，故反向只需几百 bps。
+反馈通道不可用时自动退回纯 FEC 盲发。报文格式、状态机与理论依据见
+`docs/FEEDBACK_PROTOCOL.md`；剪贴板通道可行性证据见 `docs/CLIPBOARD_CHANNEL_VERIFICATION.md`。
 
 ## 常量配置
 

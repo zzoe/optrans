@@ -344,6 +344,52 @@ impl FrameCollector {
     pub fn parity_received(&self) -> usize {
         self.parity_shards.len()
     }
+
+    /// 会话标识：meta.sha256 前 4 字节（LE 读为 u32）
+    ///
+    /// 与发送端用同一规则派生，保证反馈报文的 session_id 两端一致。
+    pub fn session_id(&self) -> Option<u32> {
+        self.meta.as_ref().map(|m| {
+            u32::from_le_bytes([m.sha256[0], m.sha256[1], m.sha256[2], m.sha256[3]])
+        })
+    }
+
+    /// 各 FEC 组当前缺口（闭环反馈的数据源）
+    ///
+    /// 对每组：`deficit = 组内实际数据块数 − (已收数据块 + 已收校验分片)`。
+    /// 只有 deficit > 0 的组才列入——这些组当前无法用 FEC 恢复，需要发送端补 parity。
+    ///
+    /// 与 `try_fec_recover` 用同一判定口径（received_data + received_parity ≥ group_len）。
+    /// 未启用 FEC（meta 无 fec）时返回空——缺口由 missing_blocks 表达，ARQ 无从补起。
+    pub fn group_deficits(&self) -> Vec<(u16, u8)> {
+        let meta = match &self.meta {
+            Some(m) if m.fec_enabled() => m,
+            _ => return Vec::new(),
+        };
+        let k = meta.fec_k as usize;
+        let m = meta.fec_m as usize;
+        let num_groups = meta.fec_groups as usize;
+        let total_blocks = meta.total_blocks as usize;
+
+        let mut result = Vec::new();
+        for g in 0..num_groups {
+            let group_start = g * k;
+            let group_end = std::cmp::min(group_start + k, total_blocks);
+            let group_len = group_end - group_start;
+            let received_data = (group_start..group_end)
+                .filter(|i| self.data_blocks.contains_key(&(*i as u32)))
+                .count();
+            let received_parity = (0..m)
+                .filter(|p| self.parity_shards.contains_key(&(g as u16, *p as u16)))
+                .count();
+            let available = received_data + received_parity;
+            if available < group_len {
+                let deficit = (group_len - available) as u8;
+                result.push((g as u16, deficit));
+            }
+        }
+        result
+    }
 }
 
 impl Default for FrameCollector {

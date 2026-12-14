@@ -15,6 +15,9 @@
 
 pub mod cli;
 pub mod common;
+
+// 反馈协议模块显式导出（common 内部也可见）
+pub use common::feedback::{DeficitEntry, DoneResult, FeedbackMsg, FeedbackSnapshot, FeedbackType};
 pub mod decoder;
 pub mod encoder;
 pub mod platform;

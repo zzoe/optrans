@@ -15,6 +15,7 @@ reed-solomon = "*"
 log = "*"
 pretty_env_logger = "*"
 threadpool = "*"
+base64 = "*"
 
 [dev-dependencies]
 png = "*"

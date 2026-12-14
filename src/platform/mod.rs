@@ -18,7 +18,14 @@ pub mod macos;
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 compile_error!("optrans 仅支持 Windows 与 macOS");
 
+pub mod feedback_channel;
+
 use crate::common::error::OptransResult;
+
+/// 创建当前平台的剪贴板反馈通道
+pub fn feedback_channel() -> feedback_channel::ClipboardChannel {
+    feedback_channel::ClipboardChannel::default_for_platform()
+}
 
 /// 截屏结果：(像素缓冲, 宽, 高)
 pub type ScreenBuffer = (Vec<u8>, i32, i32);
