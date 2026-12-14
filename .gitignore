@@ -8,3 +8,6 @@ target
 *.png
 *.zip
 optrans_debug/
+
+# 运行日志（每次覆盖，不入库）
+optrans.log

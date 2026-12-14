@@ -9,12 +9,12 @@
 use std::collections::HashSet;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 use std::thread;
 
-use log::{info, warn};
+use log::{debug, info, warn};
 
 use crate::common::error::{OptransError, OptransResult};
 use crate::common::types::{DecodedFrame, EncodingMode, FrameLocation, FrameType, IngestResult};
@@ -30,6 +30,57 @@ use crate::receiver::reassemble::FileAssembler;
 /// 解码任务队列积压上限（M10 背压）：超过后暂停提交新截屏帧，
 /// 防止 display loop 重绘风暴期间任务与像素缓冲堆积。
 const MAX_DECODE_QUEUE: usize = 8;
+
+/// 链路质量度量：按「帧序号连续性」统计真实接收率。
+///
+/// 与旧 window_ok/window_total（只数成功摄入的数据块 vs 数据块+parity）
+/// 不同，这里用采集端看到的 seq 缺口——它直接反映「发送端刷了多少帧、
+/// 实际截到多少帧」，是速率闭环唯一可信的输入信号。
+/// 采集线程写入，aggregator 每次上报时读取并清零（滑动窗口）。
+#[derive(Default)]
+pub struct LinkQuality {
+    seen: AtomicU64,
+    missed: AtomicU64,
+}
+
+impl LinkQuality {
+    fn record(&self, seq: u16, prev: Option<u16>) {        match prev {
+            Some(last) => {
+                let delta = seq.wrapping_sub(last);
+                // delta==0 重复帧不计；大跳变视为回绕/重置，只记 1 帧
+                if delta == 0 {
+                    return;
+                }
+                if delta < 1000 {
+                    self.seen.fetch_add(1, Ordering::Relaxed);
+                    self.missed
+                        .fetch_add(delta as u64 - 1, Ordering::Relaxed);
+                } else {
+                    self.seen.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None => {
+                self.seen.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// 读取并清零窗口：返回 (收到帧数, 应到帧数)
+    fn take(&self) -> (u64, u64) {
+        let seen = self.seen.swap(0, Ordering::Relaxed);
+        let missed = self.missed.swap(0, Ordering::Relaxed);
+        (seen, seen + missed)
+    }
+
+    /// 读取并清零窗口，换算成 REPORT 用的 (ok, total)（u16 截断）
+    fn window(&self) -> (u16, u16) {
+        let (seen, total) = self.take();
+        (
+            seen.min(u16::MAX as u64) as u16,
+            total.min(u16::MAX as u64) as u16,
+        )
+    }
+}
 
 /// 执行接收操作的主入口（v0.19: 流水线架构）
 ///
@@ -54,21 +105,24 @@ pub fn run_receive(
     // ── shared state ──
     let shared_output = output.clone();
     let done = Arc::new(AtomicBool::new(false));
+    // 链路质量：采集线程写、aggregator 读（速率闭环的信号源）
+    let quality = Arc::new(LinkQuality::default());
 
     // ── aggregator 线程 ──
     // M2: DoneGuard 保证 aggregator 无论正常返回还是 panic，done 都会被置位，
     // 否则 capture loop 会在 aggregator 消失后无限截屏。
     let done_clone = Arc::clone(&done);
     let fb_clone = feedback.clone();
+    let quality_agg = Arc::clone(&quality);
     let aggregator = thread::spawn(move || {
         let _guard = DoneGuard(done_clone);
-        run_aggregator(rx, shared_output, fb_clone)
+        run_aggregator(rx, shared_output, fb_clone, quality_agg)
     });
 
     // ── capture 循环 ──
     // feedback 模式下 EOT 后继续截屏接收重传，直到 done 置位
     let keep_after_eot = feedback.is_some();
-    let result = run_capture_loop(tx, &done, keep_after_eot);
+    let result = run_capture_loop(tx, &done, keep_after_eot, &quality);
 
     // ── 等 aggregator 结束 ──
     match aggregator.join() {
@@ -98,6 +152,7 @@ fn run_aggregator(
     rx: mpsc::Receiver<DecodedFrame>,
     output_path: Option<std::path::PathBuf>,
     feedback: Option<crate::platform::feedback_channel::FeedbackConfig>,
+    quality: Arc<LinkQuality>,
 ) -> OptransResult<()> {
     let mut collector = FrameCollector::new();
 
@@ -105,9 +160,7 @@ fn run_aggregator(
     let mut reporter_opt: Option<crate::receiver::reporter::FeedbackReporter<dyn crate::platform::feedback_channel::FeedbackChannel + Send>> =
         None;
     let fb_config = feedback.clone();
-    // 窗口内成功/应收帧计数（供 REPORT.quality）
-    let mut window_ok: u16 = 0;
-    let mut window_total: u16 = 0;
+    // 帧驱动周期：每 N 个新帧上报一次
     let mut frames_since_report: usize = 0;
 
     loop {
@@ -139,32 +192,38 @@ fn run_aggregator(
                     Ok(IngestResult::NewBlock(idx)) => {
                         let total = collector.meta().map(|m| m.total_blocks).unwrap_or(0);
                         let received = collector.blocks_received();
-                        info!(
+                        debug!(
                             "数据块 #{}, 进度: {}/{} ({:.0}%)",
                             idx, received, total,
                             if total > 0 { received as f64 / total as f64 * 100.0 } else { 0.0 }
                         );
-                        window_ok = window_ok.wrapping_add(1);
-                        window_total = window_total.wrapping_add(1);
                         frames_since_report += 1;
                     }
                     Ok(IngestResult::NewParity(g, p)) => {
-                        info!("FEC 校验分片 组={} 序号={}", g, p);
-                        window_total = window_total.wrapping_add(1);
+                        debug!("FEC 校验分片 组={} 序号={}", g, p);
                         frames_since_report += 1;
                     }
                     Ok(IngestResult::EotReceived) => {
-                        info!("收到 EOT 信号");
+                        info!("收到 EOT 信号（aggregator），进入确认窗口");
                         if reporter_opt.is_none() {
                             return finalize_transfer(collector, output_path);
                         }
                         // 闭环：先写最终缺口快照，再进入等待窗口收重传
                         let cfg = fb_config.as_ref().unwrap();
+                        let missing = collector.missing_block_count();
+                        info!(
+                            "最终快照: 缺 {} 块 / 共 {} 块",
+                            missing,
+                            collector.meta().map(|m| m.total_blocks).unwrap_or(0)
+                        );
                         if let Some(r) = reporter_opt.as_mut() {
-                            let _ = r.report(&collector, window_ok, window_total);
+                            let (ok, tot) = quality.window();
+                            if let Err(e) = r.report(&collector, ok, tot) {
+                                warn!("写入最终 REPORT 失败: {}", e);
+                            }
                         }
                         return wait_and_finalize(
-                            rx, collector, output_path, reporter_opt.as_mut(), cfg,
+                            rx, collector, output_path, reporter_opt.as_mut(), cfg, quality,
                         );
                     }
                     // Duplicate：该块/分片早已摄入（重复截取或重传帧），幂等跳过
@@ -182,13 +241,19 @@ fn run_aggregator(
                     let interval = cfg.report_interval_frames.max(1);
                     if frames_since_report >= interval {
                         if let Some(r) = reporter_opt.as_mut() {
-                            if let Err(e) = r.report(&collector, window_ok, window_total) {
-                                warn!("写入反馈 REPORT 失败: {}", e);
+                            let (ok, tot) = quality.window();
+                            match r.report(&collector, ok, tot) {
+                                Ok(()) => {
+                                    let q = if tot == 0 { 100 } else { (ok as u32 * 100 / tot as u32) as u8 };
+                                    debug!(
+                                        "REPORT 已发: 窗口 {}/{}, 质量 {}%, 缺 {} 块",
+                                        ok, tot, q, collector.missing_block_count()
+                                    );
+                                }
+                                Err(e) => warn!("写入反馈 REPORT 失败: {}", e),
                             }
                         }
                         frames_since_report = 0;
-                        window_ok = 0;
-                        window_total = 0;
                     }
                 }
             }
@@ -215,10 +280,14 @@ fn wait_and_finalize(
     output_path: Option<std::path::PathBuf>,
     mut reporter: Option<&mut crate::receiver::reporter::FeedbackReporter<dyn crate::platform::feedback_channel::FeedbackChannel + Send>>,
     cfg: &crate::platform::feedback_channel::FeedbackConfig,
+    quality: Arc<LinkQuality>,
 ) -> OptransResult<()> {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_millis(cfg.wait_timeout_ms);
     let mut last_report = Instant::now();
+    let mut last_progress_log = Instant::now();
+    let mut retransmitted_blocks = 0usize;
+    let mut retransmitted_parity = 0usize;
 
     loop {
         // 判定口径与反馈一致：各 FEC 组缺口清零（含 FEC 可恢复）即视为可完成。
@@ -245,7 +314,12 @@ fn wait_and_finalize(
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            warn!("反馈等待窗口超时，缺口未清零，尽力 finalize");
+            warn!(
+                "反馈等待窗口超时，缺口未清零（缺 {} 块，收到重传 {} 块 / {} 分片），尽力 finalize",
+                collector.missing_block_count(),
+                retransmitted_blocks,
+                retransmitted_parity
+            );
             if let Some(r) = reporter.as_deref_mut() {
                 let _ = r.done(crate::common::feedback::DoneResult::Fail);
             }
@@ -255,9 +329,32 @@ fn wait_and_finalize(
         // 周期性重发缺口快照（发送端可能重放/丢失，状态快照幂等）
         if last_report.elapsed() >= Duration::from_millis(300) {
             if let Some(r) = reporter.as_deref_mut() {
-                let _ = r.report(&collector, 0, 0);
+                let (ok, tot) = quality.window();
+                if let Err(e) = r.report(&collector, ok, tot) {
+                    warn!("等待窗口写入 REPORT 失败: {}", e);
+                } else {
+                    debug!(
+                        "等待窗口 REPORT: 窗口 {}/{}, 缺 {} 块（已收重传 {} 块 / {} 分片）",
+                        ok,
+                        tot,
+                        collector.missing_block_count(),
+                        retransmitted_blocks,
+                        retransmitted_parity
+                    );
+                }
             }
             last_report = Instant::now();
+        }
+
+        if last_progress_log.elapsed() >= Duration::from_secs(2) {
+            info!(
+                "等待中: 缺 {} 块, 剩 {:.1}s, 已收重传 {} 块 / {} 分片",
+                collector.missing_block_count(),
+                remaining.as_secs_f64(),
+                retransmitted_blocks,
+                retransmitted_parity
+            );
+            last_progress_log = Instant::now();
         }
 
         // 非阻塞收帧：重传的 parity/data 帧继续由 collector 幂等摄入
@@ -265,10 +362,18 @@ fn wait_and_finalize(
             Ok(frame) => {
                 match collector.ingest(frame) {
                     Ok(IngestResult::NewBlock(idx)) => {
-                        info!("重传数据块 #{} 已收到", idx);
+                        retransmitted_blocks += 1;
+                        debug!(
+                            "重传数据块 #{} 已收到（累计 {} 块）",
+                            idx, retransmitted_blocks
+                        );
                     }
                     Ok(IngestResult::NewParity(g, p)) => {
-                        info!("重传校验分片 组={} 序号={} 已收到", g, p);
+                        retransmitted_parity += 1;
+                        debug!(
+                            "重传校验分片 组={} 序号={} 已收到（累计 {} 片）",
+                            g, p, retransmitted_parity
+                        );
                         // 每收到一个重传分片就尝试 FEC 恢复，可能直接补齐缺口
                         let _ = collector.try_fec_recover();
                     }
@@ -492,6 +597,7 @@ fn run_capture_loop(
     tx: mpsc::Sender<DecodedFrame>,
     done: &AtomicBool,
     keep_after_eot: bool,
+    quality: &LinkQuality,
 ) -> OptransResult<()> {
     let pool = threadpool::ThreadPool::new(2);
 
@@ -692,6 +798,9 @@ fn run_capture_loop(
     //   - 同一帧重复截到（seq 相同）→ 正常，跳过
     //   - seq > last + 1 → 中间有帧未截到 → 漏帧告警
     let mut last_seq: Option<u16> = None;
+    // EOT 去重：发送端 EOT 驻留期间持续显示同一帧，采集循环会反复截到它。
+    // 只处理首次 EOT（join 线程池 + 灌 EOT 进 channel），后续直接跳过。
+    let mut eot_seen = false;
     // 几何精修只做一次：格式信息锚定帧底部，其 CRC 对 modules_h 量化误差
     // 几乎不敏感，定位出的 modules_h 可能偏 ±10+ 模块；首个大载荷数据帧
     // 用严格 RS 解码裁决修正，后续所有帧复用正确位置。
@@ -762,6 +871,8 @@ fn run_capture_loop(
             || info.frame_type == FrameType::EOT
         {
             let seq = info.frame_sequence;
+            // 链路质量：用「上一次看到的 seq」算连续性，须在更新 last_seq 前记录
+            quality.record(seq, last_seq);
             if let Some(last) = last_seq {
                 if seq != last {
                     if seq > last.wrapping_add(1) {
@@ -784,7 +895,14 @@ fn run_capture_loop(
 
         match info.frame_type {
             FrameType::EOT => {
-                info!("收到 EOT 信号");
+                // EOT 去重：发送端在 EOT 驻留期间持续显示同一帧，采集循环会
+                // 反复截到它。每帧都 pool.join() + 灌一条 EOT 进 channel 毫无
+                // 意义（式样上百次的刷屏日志即由此而来），只需处理首次。
+                if eot_seen {
+                    continue;
+                }
+                eot_seen = true;
+                info!("收到 EOT 信号（采集端），停止接收新数据帧");
                 // M1: EOT 前 join 线程池，确保所有 in-flight 解码帧先进入 channel，
                 // 避免 EOT 先于数据帧送达 aggregator 提前收尾。
                 // threadpool 无 Drop 实现，不 join 的任务会随 worker 分离而丢失。

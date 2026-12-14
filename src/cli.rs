@@ -37,8 +37,8 @@ pub enum Command {
         /// 仅 Windows 发送端支持；反馈会占用剪贴板。
         #[arg(long, default_value_t = false)]
         feedback: bool,
-        /// EOT 后等待反馈/重传的超时（毫秒）。默认 15000。
-        #[arg(long, default_value_t = 15000)]
+        /// EOT 后等待反馈/重传的超时（毫秒）。默认 30000（ARQ 需多轮重传+反馈回落）。
+        #[arg(long, default_value_t = 30000)]
         feedback_timeout_ms: u64,
     },
     /// 接收文件：从全屏截取视觉帧并解码复原文件
@@ -52,8 +52,8 @@ pub enum Command {
         /// 每收到 N 个新帧上报一次缺口快照。默认 8。
         #[arg(long, default_value_t = 8)]
         feedback_interval: usize,
-        /// 收到 EOT 后等待重传至文件完整的超时（毫秒）。默认 15000。
-        #[arg(long, default_value_t = 15000)]
+        /// 收到 EOT 后等待重传至文件完整的超时（毫秒）。默认 30000。
+        #[arg(long, default_value_t = 30000)]
         feedback_timeout_ms: u64,
     },
 }

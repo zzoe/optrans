@@ -19,6 +19,7 @@ use std::thread;
 use crate::common::constants;
 use crate::common::error::{OptransError, OptransResult};
 use crate::common::fec::{FecEncoder, fec_group_count};
+use crate::sender::chunker::read_blocks_range;
 use crate::common::types::{BlockData, GrayEncodingConfig, MetaPayload};
 use crate::encoder::frame::Frame;
 use crate::encoder::render::render_frame_default;
@@ -97,9 +98,123 @@ fn frame_capacity_for_modules(
     (modules_w, modules_h, max_payload)
 }
 
-/// 执行发送操作的主入口（仅 Windows：发送端需要全屏置顶窗口）
+/// 发送端反馈链路：独立线程读剪贴板 → 覆盖写共享快照（纯状态，不碰渲染/显示）。
 ///
-/// `feedback`: Some = 启用带外反馈（读剪贴板缺口快照，EOT 后按需重传 parity）。
+/// 传输**开始前**启动：速率闭环要在发送过程中读 quality 动态调帧间隔，
+/// 不能等 EOT 后才起线程（旧实现在 EOT 驻留阶段才进 DONE_WAIT，反馈线程
+/// 从未运行，这是上一轮"零重传"的直接原因之一）。
+#[cfg(target_os = "windows")]
+struct FeedbackLink {
+    snapshot: Arc<std::sync::Mutex<crate::common::feedback::FeedbackSnapshot>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "windows")]
+impl FeedbackLink {
+    fn start() -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+        let snapshot = Arc::new(Mutex::new(crate::common::feedback::FeedbackSnapshot::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let snap = Arc::clone(&snapshot);
+        let st = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            use crate::platform::feedback_channel::FeedbackChannel;
+            let channel =
+                crate::platform::feedback_channel::ClipboardChannel::default_for_platform();
+            let mut last_logged_seq = 0u16;
+            while !st.load(Ordering::SeqCst) {
+                match channel.try_recv() {
+                    Ok(Some(msg)) => {
+                        let mut g = snap.lock().unwrap();
+                        let before = g.report_seq();
+                        if g.ingest(&msg) && g.report_seq() != before {
+                            debug!(
+                                "反馈读取: report_seq={} quality={}% 缺 {} 块 done={:?}",
+                                g.report_seq(),
+                                g.quality(),
+                                g.missing_blocks().len(),
+                                g.done()
+                            );
+                            if last_logged_seq == 0 {
+                                info!("首次收到接收端反馈（反馈通道确认贯通）");
+                            }
+                            last_logged_seq = g.report_seq();
+                        }
+                    }
+                    // 没报文/瞬时不可用：静默，避免刷屏
+                    Ok(None) => {}
+                    Err(e) => debug!("读剪贴板失败: {}", e),
+                }
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+        Self {
+            snapshot,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn snapshot(&self) -> Arc<std::sync::Mutex<crate::common::feedback::FeedbackSnapshot>> {
+        Arc::clone(&self.snapshot)
+    }
+
+    /// 读一次快照摘要：(report_seq, quality, 缺失块数, 样本量, done)
+    fn peek(
+        &self,
+    ) -> (
+        u16,
+        u8,
+        usize,
+        u16,
+        Option<crate::common::feedback::DoneResult>,
+    ) {
+        let g = self.snapshot.lock().unwrap();
+        (
+            g.report_seq(),
+            g.quality(),
+            g.missing_blocks().len(),
+            g.window_total(),
+            g.done(),
+        )
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for FeedbackLink {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// AIMD 帧间隔控制：质量差则乘性放慢（+50%，封顶 1000ms），
+/// 质量好则加性加快（-15%，不低于用户基线）。
+///
+/// 理论依据：远程桌面视频管线有固定渲染/编码吞吐上限，发送速率超过上限时
+/// 中间帧被管线合并丢弃（实测 seq 成段跳空 84/66/40 帧），丢帧是结构性的而非
+/// 随机误码——FEC/ARQ 都补不回带宽，唯一正解是把速率降到管线能完整呈现的水平。
+/// AIMD 是未知容量链路的经典收敛律（TCP 拥塞控制同族），无需预先标定上限。
+fn adapt_interval(current: u64, quality: u8, base: u64) -> u64 {
+    if quality < 70 {
+        (current.saturating_mul(3) / 2).clamp(base, 1000)
+    } else if quality > 95 {
+        ((current * 85) / 100).max(base)
+    } else {
+        current
+    }
+}
+
+/// 执行发送操作的主入口（仅 Windows：发送端需要全屏置顶窗口）
+/// `feedback`: Some = 启用带外反馈（速率闭环 + 按缺失块位图 ARQ 重传）。
 #[cfg(target_os = "windows")]
 pub fn run_send(
     path: PathBuf,
@@ -329,15 +444,44 @@ pub fn run_send(
         // render_tx dropped → display loop 的 rx.recv() 返回 Err
     });
 
-    // display loop: 严格串行，每帧 interval_ms
+    // ── 反馈链路：传输前启动（速率闭环全程可用）──
+    let fb_link = if feedback.is_some() {
+        Some(FeedbackLink::start())
+    } else {
+        None
+    };
+
+    // display loop: 严格串行，按自适应间隔显示
+    // 反馈启用时：每收到新 REPORT 用 quality 调整间隔（AIMD 速率闭环，
+    // 把发送速率降到远程桌面管线能完整呈现的水平，根治结构性丢帧）
+    let mut current_interval = interval_ms;
+    let mut last_seen_report = 0u16;
     for pixels in render_rx.into_iter() {
         if !window.process_messages() {
             info!("用户中止发送");
             return Ok(());
         }
 
+        if let Some(link) = &fb_link {
+            let (seq, q, missing, wt, _done) = link.peek();
+            if seq != 0 && seq != last_seen_report {
+                last_seen_report = seq;
+                // 样本太小（<3 帧）不足以判断速率，跳过以免误调
+                if wt >= 3 {
+                    let next = adapt_interval(current_interval, q, interval_ms);
+                    if next != current_interval {
+                        info!(
+                            "速率闭环: 质量 {}% / 缺 {} 块 → 帧间隔 {}ms → {}ms",
+                            q, missing, current_interval, next
+                        );
+                        current_interval = next;
+                    }
+                }
+            }
+        }
+
         window.update_bitmap(&pixels);
-        if !window.wait_with_message_pump(interval_ms) {
+        if !window.wait_with_message_pump(current_interval) {
             info!("用户中止发送");
             return Ok(());
         }
@@ -368,18 +512,21 @@ pub fn run_send(
         return Ok(());
     }
 
-    // ── 带外反馈：DONE_WAIT + 按需重传 ──
-    if let Some(cfg) = feedback {
-        run_done_wait(
+    // ── 带外反馈：按缺失块位图 ARQ 重传数据块 ──
+    if let (Some(cfg), Some(link)) = (feedback, &fb_link) {
+        run_arq(
             &mut window,
-            &parity_shards,
+            link,
+            Path::new(&path),
+            block_size,
+            total_blocks,
             module_pixels,
             modules_w,
             modules_h,
-            &            gray_config,
+            &gray_config,
             encoding_mode_bit,
-            total_blocks,
             interval_ms,
+            current_interval,
             eot_seq,
             &cfg,
         )?;
@@ -389,170 +536,172 @@ pub fn run_send(
     Ok(())
 }
 
-/// EOT 后的确认等待循环（Windows 发送端，带反馈时调用）
+/// EOT 后的 ARQ 重传循环（Windows 发送端，带反馈时调用）
 ///
-/// 反馈线程独立读剪贴板 REPORT → 更新共享快照（纯状态，主循环不阻塞）。
-/// 主显示线程在检查点读快照：有缺口则从常驻 parity 渲染重传帧显示；
-/// 收到 DONE 或超时收口。重传帧在 EOT 之后显示，正落在接收端等待窗口内。
+/// 按接收端 REPORT 的「缺失数据块位图」逐块重传——不再只重传 parity：
+/// 组内数据块丢太多时 parity 总量（m=64）填不平（k=128，40+64<128 无解），
+/// 必须直接补数据块。每帧前检查 deadline，避免旧实现单轮 256 帧 × 100ms
+/// 期间不查超时导致的长时间卡死。
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
-fn run_done_wait(
+fn run_arq(
     window: &mut SenderWindow,
-    parity_shards: &Arc<ParityShards>,
+    link: &FeedbackLink,
+    path: &Path,
+    block_size: usize,
+    total_blocks: u32,
     module_pixels: u32,
     modules_w: u32,
     modules_h: u32,
     gray_config: &GrayEncodingConfig,
     encoding_mode_bit: u8,
-    total_blocks: u32,
-    interval_ms: u64,
+    base_interval: u64,
+    mut interval: u64,
     eot_seq: u16,
     cfg: &crate::platform::feedback_channel::FeedbackConfig,
 ) -> OptransResult<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use crate::common::feedback::{DoneResult, FeedbackMsg, FeedbackSnapshot};
-    use crate::platform::feedback_channel::FeedbackChannel;
-
-    let snapshot = Arc::new(std::sync::Mutex::new(FeedbackSnapshot::new()));
-    let stop = Arc::new(AtomicBool::new(false));
-
-    // ── 反馈线程：只读剪贴板，覆盖写快照（不碰渲染/显示）──
-    let fb_stop = Arc::clone(&stop);
-    let fb_snapshot = Arc::clone(&snapshot);
-    let feedback_thread = thread::spawn(move || {
-        let channel = crate::platform::feedback_channel::ClipboardChannel::default_for_platform();
-        let mut last_seq_seen: Option<u16> = None;
-        while !fb_stop.load(Ordering::SeqCst) {
-            match channel.try_recv() {
-                Ok(Some(msg)) => {
-                    // 去重：同一 report_seq 的重复扫描不重复处理（快照 ingest 本身也幂等）
-                    let is_dup = matches!(&msg, FeedbackMsg::Report { report_seq, .. }
-                        if last_seq_seen == Some(*report_seq));
-                    let mut snap = fb_snapshot.lock().unwrap();
-                    if !is_dup && snap.ingest(&msg) {
-                        if let FeedbackMsg::Report { report_seq, .. } = &msg {
-                            last_seq_seen = Some(*report_seq);
-                        }
-                        debug!("反馈已更新: seq={:?} 缺口组={} done={:?}",
-                            snap.report_seq(), snap.deficits().len(), snap.done());
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => {} // 剪贴板瞬时不可用，忽略
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-    });
-
     let deadline = Instant::now() + Duration::from_millis(cfg.wait_timeout_ms);
-    let mut last_retransmit: Option<Instant> = None;
-    // 重传帧 seq 从 EOT 之后递增：接收端按 seq 去重跳过重复截图，
-    // 固定 seq 会让第二轮重传被误判为重复而跳过。块级去重保证内容幂等。
+    // 重传帧 seq 从 EOT 之后递增：接收端按 seq 去重，固定 seq 会被误判重复而跳过
     let mut retransmit_seq = eot_seq.wrapping_add(1);
+    let mut last_missing = usize::MAX;
+    let mut stalled_rounds = 0u32;
+    let mut last_progress = Instant::now();
+    let mut round = 0u32;
+
+    info!(
+        "进入 ARQ 等待窗口（超时 {}ms）",
+        cfg.wait_timeout_ms
+    );
 
     loop {
         if !window.process_messages() {
             info!("用户中止发送");
-            stop.store(true, Ordering::SeqCst);
-            let _ = feedback_thread.join();
             return Ok(());
         }
 
-        // 读快照判定
-        let (deficits, done, quality) = {
-            let snap = snapshot.lock().unwrap();
-            (
-                snap.deficits().to_vec(),
-                snap.done(),
-                snap.quality(),
-            )
+        // 读快照
+        let (missing_blocks, done, quality, missing_count) = {
+            let snap = link.snapshot();
+            let g = snap.lock().unwrap();
+            (g.missing_blocks(), g.done(), g.quality(), g.missing_blocks().len())
         };
 
-        // 收到明确结果 → 收口
         if let Some(result) = done {
             match result {
-                DoneResult::Ok => info!("✅ 收到接收端 DONE(OK)，传输确认成功"),
-                DoneResult::Fail => warn!("接收端 DONE(FAIL)，传输未完全成功"),
+                crate::common::feedback::DoneResult::Ok => {
+                    info!("✅ 收到接收端 DONE(OK)，传输确认成功")
+                }
+                crate::common::feedback::DoneResult::Fail => {
+                    warn!("接收端 DONE(FAIL)：缺口无法在当前条件下补齐")
+                }
             }
             break;
         }
+
+        // 速率闭环同样作用于重传：质量差就放慢
+        interval = adapt_interval(interval, quality, base_interval);
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            warn!("DONE_WAIT 超时，未收到确认（quality={}），按现状收口", quality);
+            warn!(
+                "ARQ 等待超时（缺 {} 块未补齐），按现状收口",
+                missing_count
+            );
             break;
         }
 
-        // 有缺口 → 重传一轮 parity（节流：至少间隔 interval_ms，避免刷屏）
-        let cool_down = Duration::from_millis(interval_ms.max(20) * 2);
-        let can_retransmit = last_retransmit
-            .map(|t| t.elapsed() >= cool_down)
-            .unwrap_or(true);
-        if !deficits.is_empty() && can_retransmit {
-            let mut sent = 0usize;
-            for d in &deficits {
-                let g = d.group_idx as usize;
-                if g >= parity_shards.groups.len() {
+        // 无缺口报告：可能已完整但 DONE 还没到，短暂等待
+        if missing_blocks.is_empty() {
+            window.wait_with_message_pump(120);
+            if last_progress.elapsed() >= Duration::from_secs(8) {
+                info!("无缺口且长时间无 DONE，视为已完成收口");
+                break;
+            }
+            continue;
+        }
+
+        // 进度跟踪：缺失数下降则重置停滞计数
+        if missing_count < last_missing {
+            last_missing = missing_count;
+            stalled_rounds = 0;
+            last_progress = Instant::now();
+            info!(
+                "ARQ 进度: 缺 {} 块 (quality={}%, 帧间隔 {}ms)",
+                missing_count, quality, interval
+            );
+        } else {
+            stalled_rounds += 1;
+            if stalled_rounds >= 8 {
+                warn!(
+                    "ARQ 连续 {} 轮无进展（缺 {} 块），放弃",
+                    stalled_rounds, missing_count
+                );
+                break;
+            }
+        }
+
+        // 重传缺失数据块
+        round += 1;
+        let mut sent = 0usize;
+        for &bidx in &missing_blocks {
+            if Instant::now() >= deadline {
+                warn!("ARQ 重传期间到达超时");
+                break;
+            }
+            let blocks = match read_blocks_range(path, block_size, bidx, 1) {
+                Ok(b) => b,
+                Err(e) => {
+                    warn!("读取块 {} 失败: {}", bidx, e);
                     continue;
                 }
-                // 重发该组全部 parity（接收端按 (group,parity_idx) 幂等去重）
-                for (p_idx, shard) in parity_shards.groups[g].iter().enumerate() {
-                    retransmit_seq = retransmit_seq.wrapping_add(1);
-                    let frame = match Frame::new_parity(
-                        retransmit_seq, // 递增 seq：接收端按 seq 跳过重复截图，固定值会误跳过后续重传
-                        d.group_idx,
-                        p_idx as u16,
-                        total_blocks,
-                        shard,
-                        encoding_mode_bit,
-                    ) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            warn!("构建重传 parity 帧失败: {}", e);
-                            continue;
-                        }
-                    };
-                    let px = render_frame_default(
-                        &frame, module_pixels, modules_w, modules_h, gray_config, false,
-                    );
-                    window.update_bitmap(&px);
-                    if !window.wait_with_message_pump(interval_ms) {
-                        info!("用户中止发送");
-                        stop.store(true, Ordering::SeqCst);
-                        let _ = feedback_thread.join();
-                        return Ok(());
-                    }
-                    sent += 1;
+            };
+            if blocks.is_empty() {
+                continue;
+            }
+            let refs: Vec<&BlockData> = blocks.iter().collect();
+            retransmit_seq = retransmit_seq.wrapping_add(1);
+            let frame = match Frame::new_data_merged(
+                &refs,
+                retransmit_seq,
+                total_blocks,
+                encoding_mode_bit,
+            ) {
+                Ok(f) => f,
+                Err(e) => {
+                    warn!("构建重传块 {} 帧失败: {}", bidx, e);
+                    continue;
                 }
+            };
+            let px = render_frame_default(
+                &frame,
+                module_pixels,
+                modules_w,
+                modules_h,
+                gray_config,
+                true,
+            );
+            window.update_bitmap(&px);
+            if !window.wait_with_message_pump(interval) {
+                info!("用户中止发送");
+                return Ok(());
             }
-            if sent > 0 {
-                info!("按需重传 {} 个 parity 帧（缺口组 {:?}）", sent,
-                    deficits.iter().map(|d| d.group_idx).collect::<Vec<_>>());
-            }
-            last_retransmit = Some(Instant::now());
-        } else {
-            window.wait_with_message_pump(interval_ms.min(100));
+            sent += 1;
         }
+
+        if sent > 0 {
+            info!(
+                "ARQ 第 {} 轮: 重传 {} 个数据块（缺 {} 块）",
+                round, sent, missing_count
+            );
+        }
+
+        // 给接收端留时间回传新 REPORT
+        window.wait_with_message_pump(300);
     }
 
-    stop.store(true, Ordering::SeqCst);
-    let _ = feedback_thread.join();
     Ok(())
-}
-
-/// 发送端存根：非 Windows 平台不支持发送（需要全屏置顶窗口）
-#[cfg(not(target_os = "windows"))]
-pub fn run_send(
-    _path: PathBuf,
-    _gray_levels: u32,
-    _frame_interval_ms: u64,
-    _feedback: Option<crate::platform::feedback_channel::FeedbackConfig>,
-) -> OptransResult<()> {
-    Err(OptransError::UnsupportedPlatform(
-        "发送端需要全屏置顶窗口，仅支持 Windows；请在 Windows 主机上执行 send",
-    ))
 }
 
 /// 数据帧计划条目（M10：轻量索引，帧载荷惰性生成）
@@ -687,6 +836,19 @@ fn build_parity_shards_streaming(
     }
 
     Ok(ParityShards { groups })
+}
+
+/// 发送端存根：非 Windows 平台不支持发送（需要全屏置顶窗口）
+#[cfg(not(target_os = "windows"))]
+pub fn run_send(
+    _path: PathBuf,
+    _gray_levels: u32,
+    _frame_interval_ms: u64,
+    _feedback: Option<crate::platform::feedback_channel::FeedbackConfig>,
+) -> OptransResult<()> {
+    Err(OptransError::UnsupportedPlatform(
+        "发送端需要全屏置顶窗口，仅支持 Windows；请在 Windows 主机上执行 send",
+    ))
 }
 
 /// 测试护航（M10）：帧计划 + 流式构帧与旧"全量构帧"逐字节一致

@@ -361,6 +361,37 @@ impl FrameCollector {
     ///
     /// 与 `try_fec_recover` 用同一判定口径（received_data + received_parity ≥ group_len）。
     /// 未启用 FEC（meta 无 fec）时返回空——缺口由 missing_blocks 表达，ARQ 无从补起。
+    /// 缺失数据块位图：bit i of byte b 表示块 b*8+i 尚未收到。
+    ///
+    /// 发送端据此重传具体数据块。与 FEC 组缺口互补：组缺口告诉发送端
+    /// "再给几个分片就能恢复"，位图告诉发送端"到底缺哪几块"——
+    /// 组内数据块丢太多时 parity 总量填不平，必须直接补数据块。
+    pub fn missing_block_bitmap(&self) -> Vec<u8> {
+        if self.total_blocks == 0 {
+            return Vec::new();
+        }
+        let total = self.total_blocks as usize;
+        let mut bitmap = vec![0u8; total.div_ceil(8)];
+        for idx in 0..self.total_blocks {
+            if !self.data_blocks.contains_key(&idx) {
+                let byte = (idx as usize) / 8;
+                let bit = (idx as usize) % 8;
+                bitmap[byte] |= 1 << bit;
+            }
+        }
+        bitmap
+    }
+
+    /// 缺失数据块数量
+    pub fn missing_block_count(&self) -> usize {
+        if self.total_blocks == 0 {
+            return 0;
+        }
+        (0..self.total_blocks)
+            .filter(|i| !self.data_blocks.contains_key(i))
+            .count()
+    }
+
     pub fn group_deficits(&self) -> Vec<(u16, u8)> {
         let meta = match &self.meta {
             Some(m) if m.fec_enabled() => m,

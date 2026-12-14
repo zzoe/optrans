@@ -28,14 +28,30 @@ optrans receive --feedback
 | 子命令    | 参数       | 说明                                             |
 | --------- | ---------- | ------------------------------------------------ |
 | `send`    | `path`     | 待发送的文件路径                                 |
-| `send`    | `--feedback` | 启用带外反馈：读剪贴板缺口快照，EOT 后按需重传 parity（仅 Windows） |
-| `send`    | `--feedback-timeout-ms` | EOT 后等待确认的超时，默认 15000 |
+| `send`    | `--feedback` | 启用带外反馈：速率闭环（按 quality 调帧间隔）+ 按缺失块位图 ARQ 重传数据块（仅 Windows） |
+| `send`    | `--feedback-timeout-ms` | EOT 后 ARQ 等待窗口超时，默认 30000（需要多轮重传+反馈回落） |
 | `receive` | `[output]` | 输出文件路径（可选，不指定时从发送端元数据解析） |
-| `receive` | `--feedback` | 启用带外反馈：把缺口/结果写入剪贴板（Windows/macOS） |
+| `receive` | `--feedback` | 启用带外反馈：把缺口位图/链路质量/结果写入剪贴板（Windows/macOS） |
 | `receive` | `--feedback-interval` | 每 N 个新帧上报一次缺口，默认 8 |
-| `receive` | `--feedback-timeout-ms` | EOT 后等待重传至完整的超时，默认 15000 |
+| `receive` | `--feedback-timeout-ms` | EOT 后等待重传至完整的超时，默认 30000 |
 
 反馈通道默认关闭（保持纯光学单向行为）。启用时占用系统剪贴板，两端需同时开启。详见 `docs/FEEDBACK_PROTOCOL.md` 与 `docs/CLIPBOARD_CHANNEL_VERIFICATION.md`。
+
+## 日志
+
+每次运行在**当前目录覆盖写** `optrans.log`，每行以本地时间戳开头，格式：
+
+```
+2026-12-14 11:42:03.275 INFO  receiver::engine > 收到 EOT 信号（采集端），停止接收新数据帧
+```
+
+控制台同步输出同一格式。级别默认 `Info`，用环境变量提升：
+
+```powershell
+$env:OPTRANS_LOG="debug"; .\optrans.exe receive --feedback   # 含每帧/每次 REPORT 详情
+```
+
+逐行 flush，进程被强杀时日志停在最后一行，可直接定位卡点。
 
 所有调优参数均为程序内部常量，可在 `src/common/constants.rs` 中调整。
 

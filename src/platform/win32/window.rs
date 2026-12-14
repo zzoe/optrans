@@ -480,24 +480,32 @@ impl SenderWindow {
     /// 使用 `MsgWaitForMultipleObjects` 阻塞等待，线程在无消息时真正挂起，零 CPU 占用。
     /// 消息到达时立即唤醒处理，确保 UI 响应性。
     ///
+    /// **绝对超时**：以 `Instant` 记录截止时刻，每轮只等剩余时间。相对超时（每轮
+    /// 都等满 `ms`）在持续有输入消息的环境里永不返回——远程桌面持续投递
+    /// 鼠标/绘制/输入消息，实测导致发送端在 EOT 驻留阶段卡死。
+    ///
     /// 返回 `true` 如果应该继续运行，`false` 如果收到了退出消息。
     pub fn wait_with_message_pump(&self, ms: u64) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
         loop {
             if !self.process_messages() {
                 return false;
             }
-            let ret = unsafe {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = (deadline - now).as_millis().max(1) as u32;
+            // 立即返回也有意义：醒来后回到循环顶部处理消息并重算剩余时间
+            let _ = unsafe {
                 ffi::MsgWaitForMultipleObjects(
                     0,
                     std::ptr::null(),
                     0,
-                    ms as u32,
+                    remaining,
                     ffi::QS_ALLINPUT,
                 )
             };
-            if ret != ffi::WAIT_OBJECT_0 {
-                break;
-            }
         }
         true
     }

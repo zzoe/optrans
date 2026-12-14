@@ -162,6 +162,7 @@ mod tests {
                 group_idx: 3,
                 deficit: 2,
             }],
+            missing: vec![0b0000_0011],
         };
         let text = encode_feedback(&msg).unwrap();
         assert!(text.starts_with(FEEDBACK_PREFIX));

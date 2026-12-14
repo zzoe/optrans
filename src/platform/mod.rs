@@ -22,6 +22,18 @@ pub mod feedback_channel;
 
 use crate::common::error::OptransResult;
 
+/// 本地时间戳字符串 `YYYY-MM-DD HH:MM:SS.mmm`（供日志用）
+pub fn local_timestamp() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        win32::time::local_timestamp()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::time::local_timestamp()
+    }
+}
+
 /// 创建当前平台的剪贴板反馈通道
 pub fn feedback_channel() -> feedback_channel::ClipboardChannel {
     feedback_channel::ClipboardChannel::default_for_platform()

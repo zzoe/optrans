@@ -11,3 +11,4 @@ pub mod helpers;
 pub mod capture;
 pub mod window;
 pub mod clipboard;
+pub mod time;

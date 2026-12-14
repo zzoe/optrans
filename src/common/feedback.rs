@@ -85,7 +85,12 @@ pub enum FeedbackMsg {
         window_ok: u16,
         window_total: u16,
         quality: u8,
+        /// FEC 组级缺口（每个还差几个分片才能恢复）
         deficits: Vec<DeficitEntry>,
+        /// 缺失数据块位图：bit i of byte b 表示块 b*8+i 尚未收到。
+        /// 发送端据此重传「具体数据块」而非仅 parity——组内数据块大量丢失时
+        /// parity 总量（m=64）不足以补（k=128，40+64<128 数学上无解）。
+        missing: Vec<u8>,
     },
     /// 传输结果
     Done {
@@ -142,6 +147,7 @@ impl FeedbackMsg {
                 window_total,
                 quality,
                 deficits,
+                missing,
             } => {
                 buf.extend_from_slice(&session_id.to_le_bytes());
                 buf.extend_from_slice(&report_seq.to_le_bytes());
@@ -153,6 +159,10 @@ impl FeedbackMsg {
                     buf.extend_from_slice(&d.group_idx.to_le_bytes());
                     buf.push(d.deficit);
                 }
+                // 缺失块位图（长度前缀 u16，便于无位图/大位图兼容）
+                let bitmap_len = missing.len().min(u16::MAX as usize);
+                buf.extend_from_slice(&(bitmap_len as u16).to_le_bytes());
+                buf.extend_from_slice(&missing[..bitmap_len]);
             }
             Self::Done { session_id, result } => {
                 buf.extend_from_slice(&session_id.to_le_bytes());
@@ -222,12 +232,12 @@ impl FeedbackMsg {
                 let quality = payload[10];
                 let groups_len = payload[11] as usize;
                 let need = 12 + groups_len * 3;
-                if payload.len() != need {
+                if payload.len() < need + 2 {
                     return Err(OptransError::InvalidArgument(format!(
-                        "REPORT deficits 长度不符: groups_len={}, payload={}, 期望 {}",
+                        "REPORT 长度不足: groups_len={}, payload={}, 至少 {}",
                         groups_len,
                         payload.len(),
-                        need
+                        need + 2
                     )));
                 }
                 let mut deficits = Vec::with_capacity(groups_len);
@@ -238,6 +248,20 @@ impl FeedbackMsg {
                         deficit: payload[off + 2],
                     });
                 }
+                // 缺失块位图（u16 长度前缀）
+                let bm_len = u16::from_le_bytes(
+                    payload[need..need + 2].try_into().unwrap(),
+                ) as usize;
+                let bm_start = need + 2;
+                if payload.len() != bm_start + bm_len {
+                    return Err(OptransError::InvalidArgument(format!(
+                        "REPORT 位图长度不符: bm_len={}, payload={}, 期望 {}",
+                        bm_len,
+                        payload.len(),
+                        bm_start + bm_len
+                    )));
+                }
+                let missing = payload[bm_start..bm_start + bm_len].to_vec();
                 Ok(Self::Report {
                     session_id,
                     report_seq,
@@ -245,6 +269,7 @@ impl FeedbackMsg {
                     window_total,
                     quality,
                     deficits,
+                    missing,
                 })
             }
             FeedbackType::Done => {
@@ -307,6 +332,10 @@ pub struct FeedbackSnapshot {
     report_seq: u16,
     deficits: Vec<DeficitEntry>,
     quality: u8,
+    /// 最近一次 REPORT 的应到帧数（样本量，0 表示刚起步/无尝试）
+    window_total: u16,
+    /// 缺失数据块位图（发送端据此重传具体块）
+    missing: Vec<u8>,
     done: Option<DoneResult>,
     /// 已接受过有效 REPORT
     has_report: bool,
@@ -325,6 +354,8 @@ impl FeedbackSnapshot {
             report_seq: 0,
             deficits: Vec::new(),
             quality: 100,
+            window_total: 0,
+            missing: Vec::new(),
             done: None,
             has_report: false,
         }
@@ -341,6 +372,8 @@ impl FeedbackSnapshot {
                 report_seq,
                 quality,
                 deficits,
+                missing,
+                window_total: wt,
                 ..
             } => {
                 // session_id 绑定：首次收到 REPORT 时锁定会话
@@ -358,6 +391,8 @@ impl FeedbackSnapshot {
                 self.report_seq = *report_seq;
                 self.deficits = deficits.clone();
                 self.quality = *quality;
+                self.window_total = *wt;
+                self.missing = missing.clone();
                 self.has_report = true;
                 true
             }
@@ -390,6 +425,11 @@ impl FeedbackSnapshot {
         self.quality
     }
 
+    /// 最近 REPORT 的应到帧数（样本量；0 = 无有效样本，速率控制应跳过）
+    pub fn window_total(&self) -> u16 {
+        self.window_total
+    }
+
     /// 是否仍有缺口
     pub fn has_deficits(&self) -> bool {
         !self.deficits.is_empty()
@@ -398,6 +438,32 @@ impl FeedbackSnapshot {
     /// 当前缺口快照（只读）
     pub fn deficits(&self) -> &[DeficitEntry] {
         &self.deficits
+    }
+
+    /// 缺失数据块位图（只读）
+    pub fn missing(&self) -> &[u8] {
+        &self.missing
+    }
+
+    /// 把缺失块位图解码成块索引列表
+    pub fn missing_blocks(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (byte_idx, byte) in self.missing.iter().enumerate() {
+            if *byte == 0 {
+                continue;
+            }
+            for bit in 0..8u32 {
+                if byte & (1 << bit) != 0 {
+                    out.push(byte_idx as u32 * 8 + bit);
+                }
+            }
+        }
+        out
+    }
+
+    /// 是否仍有缺口（含数据块缺口）
+    pub fn has_missing(&self) -> bool {
+        self.missing.iter().any(|b| *b != 0)
     }
 
     /// 传输结果（若已收到 DONE）
@@ -423,6 +489,7 @@ mod tests {
             window_total: 100,
             quality: 90,
             deficits,
+            missing: vec![],
         }
     }
 
@@ -516,6 +583,30 @@ mod tests {
     }
 
     #[test]
+    fn report_with_missing_bitmap_roundtrip() {
+        let msg = FeedbackMsg::Report {
+            session_id: 0xABCD,
+            report_seq: 3,
+            window_ok: 10,
+            window_total: 12,
+            quality: 83,
+            deficits: vec![DeficitEntry {
+                group_idx: 1,
+                deficit: 5,
+            }],
+            // 块 0、2、9 缺失 → byte0 = 0b0000_0101, byte1 = 0b0000_0010
+            missing: vec![0b0000_0101, 0b0000_0010],
+        };
+        let decoded = FeedbackMsg::from_bytes(&msg.to_bytes(7)).unwrap();
+        assert_eq!(decoded, msg);
+        // 位图解码成块索引
+        let mut snap = FeedbackSnapshot::new();
+        assert!(snap.ingest(&msg));
+        assert_eq!(snap.missing_blocks(), vec![0, 2, 9]);
+        assert!(snap.has_missing());
+    }
+
+    #[test]
     fn snapshot_seq_monotonic() {
         let mut snap = FeedbackSnapshot::new();
         let m1 = sample_report(
@@ -556,6 +647,7 @@ mod tests {
             window_total: 0,
             quality: 0,
             deficits: vec![],
+            missing: vec![],
         };
         assert!(!snap.ingest(&other));
     }

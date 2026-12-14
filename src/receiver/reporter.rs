@@ -50,6 +50,8 @@ impl<C: FeedbackChannel + ?Sized> FeedbackReporter<C> {
         } else {
             ((window_ok as u32 * 100) / window_total as u32).min(100) as u8
         };
+        // 缺失数据块位图：让发送端能直接补块（不只补 parity）
+        let missing = collector.missing_block_bitmap();
         let msg = FeedbackMsg::Report {
             session_id: self.session_id,
             report_seq: self.report_seq,
@@ -57,6 +59,7 @@ impl<C: FeedbackChannel + ?Sized> FeedbackReporter<C> {
             window_total,
             quality,
             deficits,
+            missing,
         };
         self.channel.send(&msg)
     }

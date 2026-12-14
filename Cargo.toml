@@ -1,6 +1,6 @@
 [package]
 name = "optrans"
-version = "0.28.0-beta.1"
+version = "0.29.0-beta.1"
 edition = "2024"
 description = "无网络文件传输：通过屏幕视觉编码在隔离网络间单向传递文件"
 
@@ -12,8 +12,7 @@ path = "src/main.rs"
 clap = { version = "*", features = ["derive"] }
 sha2 = "*"
 reed-solomon = "*"
-log = "*"
-pretty_env_logger = "*"
+log = { version = "*", features = ["std"] }
 threadpool = "*"
 base64 = "*"
 
