@@ -554,6 +554,17 @@ fn verify_finder_vertical(
         }
     }
 
+    // v0.28: 候选贴近图像上下沿时，垂直 pattern 必然被屏幕边界截断——真帧铺满
+    // 屏幕（远程桌面按宽缩放后帧底边距常被裁到屏幕外），BL finder 的第 5 段黑环
+    // 落在屏幕外，5 段窗口永远凑不齐，下方也不存在黑边可供降级判定。
+    // 此时不能再要求完整 pattern 或黑边，否则真帧的 BL 永远验证不过，
+    // 三角组里只剩数据区的假 finder，格式信息（锚定帧底部）永远读不出。
+    let dist_bottom = (h as i32 - 1 - cy) as f64;
+    let dist_top = cy as f64;
+    if dist_bottom <= fp.module_size * 4.5 || dist_top <= fp.module_size * 4.5 {
+        return Some((fp.module_size, fp.module_size, fp.center_y));
+    }
+
     None
 }
 
@@ -724,7 +735,18 @@ fn find_three_corners(candidates: &[FinderCandidate]) -> Vec<FrameLocation> {
     // 约束 (e) 本身已做 ms 一致性过滤，预聚类纯属冗余且有害。
     // 真实场景 verified 候选 ≤ 数百，C(n,3) 的廉价约束检查代价可接受；
     // 极端噪声场景以迭代预算兜底（见 search_triangles）。
-    let refs: Vec<&FinderCandidate> = candidates.iter().collect();
+    //
+    // v0.28: 枚举顺序按 module_size 降序。迭代预算耗尽时搜索会中途截断，
+    // 截断的是「排在后面」的组合——若按扫描顺序（自上而下）枚举，屏幕边缘
+    // 噪声（窗口边框、任务栏等）会先吃光预算，真帧三角反而被丢弃。
+    // 真帧铺满屏幕，其 finder 的 ms 总是屏上最大的一批，优先枚举即可保证
+    // 被截断的是小 ms 噪声。
+    let mut refs: Vec<&FinderCandidate> = candidates.iter().collect();
+    refs.sort_by(|a, b| {
+        b.module_size
+            .partial_cmp(&a.module_size)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let mut all_results: Vec<(FrameLocation, f64)> = Vec::new();
     search_triangles(&refs, &mut all_results);
 
@@ -815,7 +837,11 @@ fn search_triangles(
             for k in (j + 1)..n {
                 iterations += 1;
                 if iterations > MAX_ITERATIONS {
-                    log::warn!("三角搜索超出迭代预算（候选过多），提前截断");
+                    log::warn!(
+                        "三角搜索超出迭代预算（候选 {} 个，已枚举 {} 组），提前截断",
+                        n,
+                        iterations
+                    );
                     break 'budget;
                 }
                 let c = candidates[k];

@@ -63,6 +63,9 @@ pub struct SenderWindow {
     hwnd: ffi::HWND,
     /// 窗口上下文（USERDATA 同指针；Drop 时兜底释放）
     ctx: *mut WindowContext,
+    /// 首个真实帧尚未绘制。`render_initial_frame` 画的白色边框只用于让用户
+    /// 看到窗口已出现，必须在首个真实帧上屏时抹掉——否则它会永久留在屏上。
+    first_paint: bool,
 }
 
 /// 窗口过程回调
@@ -325,7 +328,7 @@ impl SenderWindow {
             ffi::SetWindowLongPtrW(hwnd, USERDATA_OFFSET, ctx as isize);
         }
 
-        let mut window = SenderWindow { hwnd, ctx };
+        let mut window = SenderWindow { hwnd, ctx, first_paint: true };
 
         // 渲染醒目的初始帧：全黑底色 + 白色窗口边缘边框
         window.render_initial_frame();
@@ -395,8 +398,16 @@ impl SenderWindow {
         let frame_h = (ctx.modules_h * ctx.module_pixels) as usize;
         let margin = ctx.frame_margin as usize;
 
-        // 不再每帧整窗 fill(0)：边距区域创建时已清零且此后永不写入，
-        // 整窗填充是每帧 10.9MB 的无谓 memset。
+        // 首个真实帧：整窗清零，抹掉 render_initial_frame 画的白色边框。
+        // 之后不再每帧 fill(0)：边距恒为黑，整窗填充是每帧 10.9MB 的无谓 memset。
+        //
+        // 白边必须抹掉的原因：它位于窗口最外沿，与帧的三个 finder 相距仅 7.5 个
+        // 模块，会在接收端的水平/垂直游程扫描里制造大量假 finder 候选，把真帧
+        // 三角挤出候选列表（实测表现为「三角候选已截断 + 格式 CRC 全部失败」）。
+        if self.first_paint {
+            ctx.bitmap_buffer.fill(0);
+        }
+
         // 将帧像素逐行写入 bitmap_buffer，起始偏移 (margin, margin)
         let expected_len = frame_w * frame_h * RGBA_CHANNELS;
         let copy_len = pixels.len().min(expected_len);
@@ -416,7 +427,13 @@ impl SenderWindow {
         }
 
         // 触发 WM_PAINT
-        self.invalidate();
+        if self.first_paint {
+            self.first_paint = false;
+            // 首帧整窗重绘：把「黑边距 + 帧」一次性刷上屏，此后只刷帧区域
+            self.invalidate_full();
+        } else {
+            self.invalidate();
+        }
     }
 
     /// 显示窗口并强制置顶
@@ -474,6 +491,17 @@ impl SenderWindow {
             ffi::GdiFlush();
             // 等待 DWM 完成合成，确保像素已上屏
             // DWM 按 vsync 刷新（~60Hz），此调用阻塞至下一次合成完成
+            let _ = ffi::DwmFlush();
+        }
+    }
+
+    /// 使整个客户区无效并重绘（仅首帧使用：把黑边距与帧一次性刷上屏）。
+    fn invalidate_full(&self) {
+        unsafe {
+            // SAFETY: hwnd 有效；lpRect=NULL 表示整个客户区
+            ffi::InvalidateRect(self.hwnd, ptr::null(), 0);
+            ffi::UpdateWindow(self.hwnd);
+            ffi::GdiFlush();
             let _ = ffi::DwmFlush();
         }
     }

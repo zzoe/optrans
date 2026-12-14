@@ -774,6 +774,30 @@ fn run_capture_loop(
                 desc
             ));
         }
+        // 面积最大的前 5 个候选几何：真帧三角若在列表里却解不出，多半是 ms
+        // 被边缘噪声污染（采样网格整体漂移，几何搜索只调 modules_w 救不回来）；
+        // 真帧三角若根本不在列表里，则是候选被截断或 finder 验证失败。
+        let top: Vec<String> = candidates
+            .iter()
+            .take(5)
+            .map(|(l, _)| {
+                format!(
+                    "{}x{} ms={:.2} tl=({:.0},{:.0}) tr=({:.0},{:.0}) bl=({:.0},{:.0})",
+                    l.modules_w,
+                    l.modules_h,
+                    l.tl.module_size,
+                    l.tl.center_x,
+                    l.tl.center_y,
+                    l.tr.center_x,
+                    l.tr.center_y,
+                    l.bl.center_x,
+                    l.bl.center_y
+                )
+            })
+            .collect();
+        if !top.is_empty() {
+            diag.push_str(&format!(" | 前{}候选: {}", top.len(), top.join(" ; ")));
+        }
         warn_no_signal(scan_start, &mut last_warn, &diag);
     }
     let mut loc = meta_loc.unwrap();
