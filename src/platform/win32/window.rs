@@ -47,6 +47,8 @@ struct WindowContext {
     modules_w: u32,
     /// 垂直方向模块数
     modules_h: u32,
+    /// 顶部 UI 带（进度条）高度像素。帧图案从 `frame_margin + ui_band` 行开始。
+    ui_band: u32,
 }
 
 /// 从窗口 USERDATA 取回上下文指针。
@@ -221,6 +223,8 @@ impl SenderWindow {
                 modules_w, modules_h, module_pixels
             )));
         }
+        // 顶部进度带高度：进度条画在窗口最上方，其下仍留整段 frame_margin 静默区
+        let ui_band = crate::common::constants::UI_BAND_PX;
 
         let hinstance = unsafe { ffi::GetModuleHandleW(ptr::null()) };
         if hinstance == ffi::NULL as ffi::HINSTANCE {
@@ -233,7 +237,7 @@ impl SenderWindow {
         let class_name = to_wide("OptransSenderWindow");
         let window_title = to_wide("optrans - Optical Transfer");
 
-        // 窗口尺寸 = 帧图案尺寸 + 2×frame_margin 边距
+        // 窗口尺寸 = 帧图案尺寸 + 2×frame_margin 边距 + 顶部 UI 带
         // L3: saturating 链防止超大参数溢出为负
         let window_w = (modules_w as usize)
             .saturating_mul(module_pixels as usize)
@@ -242,6 +246,7 @@ impl SenderWindow {
         let window_h = (modules_h as usize)
             .saturating_mul(module_pixels as usize)
             .saturating_add(frame_margin as usize * 2)
+            .saturating_add(ui_band as usize)
             .min(i32::MAX as usize) as i32;
 
         // 居中显示
@@ -323,6 +328,7 @@ impl SenderWindow {
             frame_margin,
             modules_w,
             modules_h,
+            ui_band,
         }));
         unsafe {
             ffi::SetWindowLongPtrW(hwnd, USERDATA_OFFSET, ctx as isize);
@@ -350,35 +356,15 @@ impl SenderWindow {
         Ok(window)
     }
 
-    /// 渲染初始可见帧（全黑 + 白色窗口边缘边框），确保用户能看到窗口
+    /// 渲染初始帧（全黑）。窗口可见性由顶部进度带提供。
     fn render_initial_frame(&mut self) {
         // SAFETY: ctx 由 create_sized 分配且有效，未销毁前不释放
         let ctx = unsafe { &mut *self.ctx };
 
-        let w = ctx.width as usize;
-        let h = ctx.height as usize;
-        let buf = &mut ctx.bitmap_buffer;
-
-        // 填充整个缓冲区为黑色
-        buf.fill(0);
-
-        // 绘制白色窗口边缘边框（4 像素宽）
-        let border = 4usize;
-        for y in 0..h {
-            for x in 0..w {
-                let in_border = x < border
-                    || x >= w - border
-                    || y < border
-                    || y >= h - border;
-                if in_border {
-                    let idx = (y * w + x) * RGBA_CHANNELS;
-                    buf[idx] = 255;     // R
-                    buf[idx + 1] = 255; // G
-                    buf[idx + 2] = 255; // B
-                    buf[idx + 3] = 255; // A
-                }
-            }
-        }
+        // 全黑。窗口可见性由顶部进度带提供（首帧之前先画一次空进度条），
+        // 不再画白色边框——那条白边会永久留在屏上，并在帧四周制造额外黑白
+        // 游程，污染接收端的 finder 候选与模块尺寸估计。
+        ctx.bitmap_buffer.fill(0);
 
         // 缓冲区首地址存入窗口额外内存（wnd_proc 通过 USERDATA 取回）
         unsafe {
@@ -397,24 +383,21 @@ impl SenderWindow {
         let frame_w = (ctx.modules_w * ctx.module_pixels) as usize;
         let frame_h = (ctx.modules_h * ctx.module_pixels) as usize;
         let margin = ctx.frame_margin as usize;
+        let frame_top = margin + ctx.ui_band as usize;
 
-        // 首个真实帧：整窗清零，抹掉 render_initial_frame 画的白色边框。
+        // 首个真实帧：整窗清零，清掉 UI 带之外可能残留的内容。
         // 之后不再每帧 fill(0)：边距恒为黑，整窗填充是每帧 10.9MB 的无谓 memset。
-        //
-        // 白边必须抹掉的原因：它位于窗口最外沿，与帧的三个 finder 相距仅 7.5 个
-        // 模块，会在接收端的水平/垂直游程扫描里制造大量假 finder 候选，把真帧
-        // 三角挤出候选列表（实测表现为「三角候选已截断 + 格式 CRC 全部失败」）。
         if self.first_paint {
             ctx.bitmap_buffer.fill(0);
         }
 
-        // 将帧像素逐行写入 bitmap_buffer，起始偏移 (margin, margin)
+        // 将帧像素逐行写入 bitmap_buffer，起始偏移 (margin, margin + ui_band)
         let expected_len = frame_w * frame_h * RGBA_CHANNELS;
         let copy_len = pixels.len().min(expected_len);
 
         let src_stride = frame_w * RGBA_CHANNELS;
         let dst_stride = window_w * RGBA_CHANNELS;
-        let dst_base = margin * dst_stride + margin * RGBA_CHANNELS; // 偏移 (margin, margin)
+        let dst_base = frame_top * dst_stride + margin * RGBA_CHANNELS;
 
         let rows = copy_len.div_ceil(src_stride);
         for row in 0..rows {
@@ -433,6 +416,39 @@ impl SenderWindow {
             self.invalidate_full();
         } else {
             self.invalidate();
+        }
+    }
+
+    /// 更新顶部进度带并立即重绘该带（不 flush，留给随后的 `update_bitmap`）
+    ///
+    /// 进度带与帧区域分开失效：两次 `UpdateWindow` 各自带一个矩形 `rcPaint`，
+    /// 若同时失效两块，update region 的包围盒会退化成整窗，脏矩形优化失效。
+    pub fn update_progress(&mut self, view: &crate::sender::progress::ProgressView) {
+        // SAFETY: ctx 由 create_sized 分配且有效，未销毁前不释放
+        let ctx = unsafe { &mut *self.ctx };
+        let win_w = ctx.width as usize;
+        let band_h = ctx.ui_band as usize;
+        if win_w == 0 || band_h == 0 {
+            return;
+        }
+        let band_len = win_w * band_h * RGBA_CHANNELS;
+        if ctx.bitmap_buffer.len() >= band_len {
+            crate::sender::progress::draw(
+                &mut ctx.bitmap_buffer[..band_len],
+                win_w,
+                band_h,
+                view,
+            );
+        }
+        let band_rect = ffi::RECT {
+            left: 0,
+            top: 0,
+            right: win_w as i32,
+            bottom: band_h as i32,
+        };
+        unsafe {
+            ffi::InvalidateRect(self.hwnd, &band_rect, 0);
+            ffi::UpdateWindow(self.hwnd);
         }
     }
 
@@ -476,11 +492,12 @@ impl SenderWindow {
         let frame_w = (ctx.modules_w * ctx.module_pixels) as i32;
         let frame_h = (ctx.modules_h * ctx.module_pixels) as i32;
         let margin = ctx.frame_margin as i32;
+        let top = margin + ctx.ui_band as i32;
         let frame_rect = ffi::RECT {
             left: margin,
-            top: margin,
+            top,
             right: margin + frame_w,
-            bottom: margin + frame_h,
+            bottom: top + frame_h,
         };
         unsafe {
             // 只标记帧区域为"脏"（bErase=0，不擦背景）

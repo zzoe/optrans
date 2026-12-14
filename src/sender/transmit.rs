@@ -60,7 +60,11 @@ fn calculate_frame_capacity(
     let (screen_w, screen_h) = crate::platform::screen_size();
 
     let modules_w = ((screen_w as u32).saturating_sub(frame_margin * 2)) / module_pixels;
-    let modules_h = ((screen_h as u32).saturating_sub(frame_margin * 2)) / module_pixels;
+    // 顶部进度带从帧容量里扣除：UI 带 + 帧边距是两段独立的区域，
+    // 帧图案必须整体下移 UI_BAND，否则进度条会挤占 finder 上方的静默区。
+    let ui_band = crate::common::constants::UI_BAND_PX;
+    let modules_h =
+        ((screen_h as u32).saturating_sub(frame_margin * 2 + ui_band)) / module_pixels;
 
     let (m_w, m_h, payload) = frame_capacity_for_modules(modules_w, modules_h, gray_config);
     (m_w, m_h, payload)
@@ -179,6 +183,11 @@ impl FeedbackLink {
             g.window_total(),
             g.done(),
         )
+    }
+
+    /// 缺失的具体块号（进度条红色标记用）
+    fn peek_missing(&self) -> Vec<u32> {
+        self.snapshot.lock().unwrap().missing_blocks()
     }
 
     fn shutdown(&mut self) {
@@ -393,6 +402,18 @@ pub fn run_send(
         info!("用户中止发送");
         return Ok(());
     }
+    // 进度带总帧数 = 1(元数据) + 数据帧 + 校验帧；已发送计数从元数据帧起算
+    let progress_total = 1u32
+        .wrapping_add(total_data_frames as u32)
+        .wrapping_add(total_parity_frames as u32);
+    let mut progress_sent: u32 = 0;
+    // 先把空进度条画出来：窗口此时尚未显示任何图案，进度带就是「窗口已就位」的可见标志
+    window.update_progress(&crate::sender::progress::ProgressView {
+        sent: 0,
+        total: progress_total,
+        missing_blocks: &[],
+        total_blocks,
+    });
     {
         let meta_gray_config = GrayEncodingConfig::new(2)?;
         let pixels = render_frame_default(
@@ -404,6 +425,13 @@ pub fn run_send(
             false,
         );
         window.update_bitmap(&pixels);
+        progress_sent += 1;
+        window.update_progress(&crate::sender::progress::ProgressView {
+            sent: progress_sent,
+            total: progress_total,
+            missing_blocks: &[],
+            total_blocks,
+        });
         debug!("  [META] seq={}", meta_frame.sequence());
 
         info!("□ 元数据帧已显示，{}ms 后开始发送...", BOUNDARY_DWELL_MS);
@@ -532,7 +560,19 @@ pub fn run_send(
             }
         }
 
+        // 先刷进度带（独立 WM_PAINT，不 flush），再由 update_bitmap 刷帧并统一 flush
+        let missing_now = fb_link
+            .as_ref()
+            .map(|l| l.peek_missing())
+            .unwrap_or_default();
+        window.update_progress(&crate::sender::progress::ProgressView {
+            sent: progress_sent,
+            total: progress_total,
+            missing_blocks: &missing_now,
+            total_blocks,
+        });
         window.update_bitmap(&pixels);
+        progress_sent = progress_sent.saturating_add(1);
         // 扣掉本帧已耗时，保证长期帧率 = 1/interval
         let elapsed = frame_start.elapsed().as_millis() as u64;
         let wait = rate.interval().saturating_sub(elapsed);
@@ -557,6 +597,17 @@ pub fn run_send(
         &gray_config,
         false,
     );
+    // 全部帧已发出：进度条走到 100%，缺口标记保留到 ARQ 收敛
+    let missing_now = fb_link
+        .as_ref()
+        .map(|l| l.peek_missing())
+        .unwrap_or_default();
+    window.update_progress(&crate::sender::progress::ProgressView {
+        sent: progress_total,
+        total: progress_total,
+        missing_blocks: &missing_now,
+        total_blocks,
+    });
     window.update_bitmap(&pixels);
     debug!("  [EOT] seq={}", eot_frame.sequence());
 
@@ -582,6 +633,7 @@ pub fn run_send(
             encoding_mode_bit,
             &mut rate,
             eot_seq,
+            progress_total,
             &cfg,
         )?;
     }
@@ -611,6 +663,7 @@ fn run_arq(
     encoding_mode_bit: u8,
     rate: &mut RateController,
     eot_seq: u16,
+    progress_total: u32,
     cfg: &crate::platform::feedback_channel::FeedbackConfig,
 ) -> OptransResult<()> {
     use std::time::{Duration, Instant};
@@ -659,6 +712,14 @@ fn run_arq(
             }
             break;
         }
+
+        // 缺口位置实时反映到进度条：红标随重传收敛而减少
+        window.update_progress(&crate::sender::progress::ProgressView {
+            sent: progress_total,
+            total: progress_total,
+            missing_blocks: &missing_blocks,
+            total_blocks,
+        });
 
         // 速率闭环同样作用于重传：劣化就放慢，连续良好就试探加速
         if let Some(next) = rate.observe(quality, samples) {
