@@ -626,9 +626,11 @@ fn decode_payload_at(
     // v0.6: 反向应用数据掩码（XOR 自反），恢复原始 RS 编码字节
     let encoded_data = crate::common::mask::apply_mask(&encoded_data);
 
-    // RS 解码：任一块纠错失败即报错（坏块混入会毒化 FEC，见 RsDecoder 文档）
+    // RS 解码：长度以格式信息的 payload_bytes 为准，忽略载荷内嵌的
+    // 4 字节长度头（后者不在 RS 保护内，单个模块误码即读成垃圾值，
+    // 实测导致 53% 的截图被整帧误弃）。任一块纠错失败即报错。
     let rs = RsDecoder::new();
-    let decoded = rs.decode(&encoded_data)?;
+    let decoded = rs.decode_with_len(&encoded_data, payload_bytes)?;
 
     Ok(decoded)
 }

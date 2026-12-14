@@ -177,24 +177,40 @@ impl FecDecoder {
             )));
         }
 
+        // 分片长度取最长者，不能假设等长：帧级长度头（载荷前 4 字节
+        // total_len）不在 RS 保护范围内，单个模块误码即可让整帧截短，
+        // 而内部 RS 块仍能全部通过。实测 359MB 传输中出现 50549 → 50487
+        // 的短分片，旧实现按首个分片长度逐列索引直接 panic。
         let shard_size = shards
             .iter()
-            .find_map(|s| s.as_ref())
-            .map(|s| s.len())
+            .filter_map(|s| s.as_ref().map(|v| v.len()))
+            .max()
             .ok_or_else(|| OptransError::RsDecode("无可用分片确定 shard_size".to_string()))?;
 
-        // 收集缺失位置索引（作为 erasures）
-        let erasures: Vec<u8> = shards
+        // 可用性掩码：None 或「当前列已超出其长度」的分片视为缺失（erasure）
+        let mut available: Vec<bool> = shards.iter().map(|s| s.is_some()).collect();
+        let mut shorts: Vec<(usize, usize)> = shards
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| if s.is_none() { Some(i as u8) } else { None })
+            .filter_map(|(j, s)| {
+                s.as_ref()
+                    .filter(|v| v.len() < shard_size)
+                    .map(|v| (v.len(), j))
+            })
+            .collect();
+        shorts.sort_unstable();
+
+        let mut erasures: Vec<u8> = available
+            .iter()
+            .enumerate()
+            .filter_map(|(j, ok)| if *ok { None } else { Some(j as u8) })
             .collect();
 
         // 恢复后的 k 个数据分片
         let mut recovered: Vec<Vec<u8>> = vec![vec![0u8; shard_size]; k];
 
-        // 若无缺失，直接复制数据分片
-        if erasures.is_empty() {
+        // 全部分片完整（等长且无缺失）：直接复制数据分片
+        if erasures.is_empty() && shorts.is_empty() {
             for (i, shard) in shards.iter().enumerate().take(k) {
                 if let Some(s) = shard {
                     recovered[i] = s.clone();
@@ -203,12 +219,33 @@ impl FecDecoder {
             return Ok(recovered);
         }
 
-        // 逐列解码
+        // 逐列解码：列号越过短分片长度后，把它并入 erasures
         let mut msg = vec![0u8; k + m];
+        let mut next_short = 0usize;
         for i in 0..shard_size {
-            // 构造 msg：已收分片取字节，缺失位置填 0
+            while next_short < shorts.len() && shorts[next_short].0 <= i {
+                available[shorts[next_short].1] = false;
+                next_short += 1;
+                erasures = available
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, ok)| if *ok { None } else { Some(j as u8) })
+                    .collect();
+            }
+            if k + m - erasures.len() < k {
+                return Err(OptransError::RsDecode(format!(
+                    "FEC 重构失败: 第 {} 字节可用分片 {} 个，少于 {}（存在截短的分片）",
+                    i,
+                    k + m - erasures.len(),
+                    k
+                )));
+            }
+            // 构造 msg：可用分片取字节，缺失位置填 0
             for (j, shard) in shards.iter().enumerate() {
-                msg[j] = shard.as_ref().map(|s| s[i]).unwrap_or(0);
+                msg[j] = match shard {
+                    Some(s) if available[j] => s[i],
+                    _ => 0,
+                };
             }
             // 解码（带已知 erasures）
             let corrected = self
@@ -365,6 +402,39 @@ mod tests {
         let recovered = decoder.reconstruct_data(&mut shards).unwrap();
         for (i, s) in recovered.iter().enumerate() {
             assert_eq!(s, &vec![i as u8; shard_size]);
+        }
+    }
+
+    #[test]
+    fn test_fec_short_shard_does_not_panic() {
+        // 回归：帧级长度头误码会让整帧截短（内部 RS 块仍全部通过），
+        // 旧实现按首个分片长度逐列索引直接 panic（index == len）。
+        // 短分片超出其长度的列必须按 erasure 处理。
+        let encoder = FecEncoder::new().unwrap();
+        let k = FEC_DATA_SHARDS;
+        let shard_size = 256;
+        let data: Vec<Vec<u8>> = (0..k)
+            .map(|i| vec![((i * 13) % 251) as u8; shard_size])
+            .collect();
+
+        let parity = encoder.encode(&data).unwrap();
+
+        let mut shards: Vec<Option<Vec<u8>>> = data.iter().cloned().map(Some).collect();
+        // 丢失 2 个数据块
+        shards[5] = None;
+        shards[90] = None;
+        // 一个校验分片被截短 7 字节
+        for (p, mut shard) in parity.into_iter().enumerate() {
+            if p == 0 {
+                shard.truncate(shard_size - 7);
+            }
+            shards.push(Some(shard));
+        }
+
+        let decoder = FecDecoder::new().unwrap();
+        let recovered = decoder.reconstruct_data(&mut shards).unwrap();
+        for (i, s) in recovered.iter().enumerate() {
+            assert_eq!(s, &data[i], "分片 {} 恢复错误", i);
         }
     }
 

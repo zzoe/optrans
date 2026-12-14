@@ -41,6 +41,54 @@ impl RsDecoder {
         self.decode_inner(encoded)
     }
 
+    /// 按格式信息给出的长度解码，忽略载荷内嵌的 4 字节长度头
+    ///
+    /// 内嵌头位于 RS 保护范围之外：单个模块误码就能把它读成任意值，
+    /// 实测 53% 的截图因此被整帧丢弃（"RS 块数不匹配: 期望 4798938 块"），
+    /// 而载荷块本身完全正确。格式信息里的 `payload_bytes` 受 CRC16 与多重
+    /// 投票保护，是可信长度；块数由编码长度直接决定，两者共同定界。
+    pub fn decode_with_len(&self, encoded: &[u8], expected_len: usize) -> OptransResult<Vec<u8>> {
+        if encoded.len() < 4 {
+            return Err(OptransError::RsDecode(
+                "编码数据太短，无法跳过长度头".to_string(),
+            ));
+        }
+        let block_data = &encoded[4..];
+        if !block_data.len().is_multiple_of(RS_TOTAL_LEN) {
+            return Err(OptransError::RsDecode(format!(
+                "编码数据大小不正确: {} bytes（应为 RS 块的整数倍）",
+                block_data.len()
+            )));
+        }
+        let num_blocks = block_data.len() / RS_TOTAL_LEN;
+        let capacity = num_blocks * RS_DATA_LEN;
+        if expected_len > capacity {
+            return Err(OptransError::RsDecode(format!(
+                "载荷长度超出编码容量: 期望 {} bytes，容量 {} bytes（{} 块）",
+                expected_len, capacity, num_blocks
+            )));
+        }
+
+        let mut result = Vec::with_capacity(expected_len);
+        for block_idx in 0..num_blocks {
+            if result.len() >= expected_len {
+                break;
+            }
+            let start = block_idx * RS_TOTAL_LEN;
+            let block = &block_data[start..start + RS_TOTAL_LEN];
+            let corrected = self.decoder.correct(block, None).map_err(|e| {
+                OptransError::RsDecode(format!(
+                    "RS 块 {} 纠错失败（共 {} 块）: {:?}",
+                    block_idx, num_blocks, e
+                ))
+            })?;
+            let take = (expected_len - result.len()).min(RS_DATA_LEN);
+            result.extend_from_slice(&corrected[..take]);
+        }
+
+        Ok(result)
+    }
+
     fn decode_inner(&self, encoded: &[u8]) -> OptransResult<Vec<u8>> {
         if encoded.len() < 4 {
             return Err(OptransError::RsDecode(
@@ -146,6 +194,28 @@ mod tests {
         let decoder = RsDecoder::new();
         let decoded = decoder.decode(&encoded).unwrap();
 
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn test_rs_decode_with_len_ignores_corrupt_header() {
+        // 回归：载荷内嵌的 4 字节长度头不在 RS 保护范围内，误码后
+        // decode() 会报"块数不匹配"，但块本身完全正确。
+        // decode_with_len 以格式信息的 payload_bytes 定界，应正常还原。
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let encoder = RsEncoder::new();
+        let mut encoded = encoder.encode(&data).unwrap();
+
+        // 模拟模块误码：把长度头改成垃圾值
+        encoded[0] = 0xFF;
+        encoded[1] = 0xFF;
+        encoded[2] = 0xFF;
+        encoded[3] = 0x7F;
+
+        let decoder = RsDecoder::new();
+        assert!(decoder.decode(&encoded).is_err(), "旧接口应因块数不匹配报错");
+
+        let decoded = decoder.decode_with_len(&encoded, data.len()).unwrap();
         assert_eq!(decoded, data);
     }
 

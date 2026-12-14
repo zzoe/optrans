@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 
+use log::info;
+
 use crate::common::error::{OptransError, OptransResult};
 use crate::common::fec::FecDecoder;
 use crate::common::types::{
@@ -84,6 +86,16 @@ impl FrameCollector {
                 // FEC 校验帧：block_index 编码 (group_idx, parity_idx)
                 let (group_idx, parity_idx) =
                     crate::common::types::decode_parity_block_index(frame.block_index);
+                // 长度必须精确等于 meta.fec_shard_size。帧级长度头（载荷前
+                // 4 字节 total_len）不在 RS 保护范围内，单个模块误码就会让
+                // 整帧截短而内部 RS 块全部通过——实测出现 50549 → 50487。
+                // 校验分片没有内部结构可以自证，长度不符必须丢弃，否则既会
+                // 破坏 FEC 重建（索引越界 / 尾部字节错位），也会毒化恢复结果。
+                if let Some(meta) = &self.meta {
+                    if frame.payload.len() != meta.fec_shard_size as usize {
+                        return Ok(IngestResult::Invalid);
+                    }
+                }
                 use std::collections::hash_map::Entry;
                 match self.parity_shards.entry((group_idx, parity_idx)) {
                     Entry::Occupied(_) => IngestResult::Duplicate,
@@ -276,6 +288,17 @@ impl FrameCollector {
                     g, received_data, group_len, received_parity, m, group_len
                 )));
             }
+
+            info!(
+                "FEC 恢复组 {}/{}: 缺失 {} 块，可用数据 {} + 校验 {}（需 {}），分片 {}B",
+                g + 1,
+                num_groups,
+                group_missing.len(),
+                received_data,
+                received_parity,
+                group_len,
+                shard_size
+            );
 
             // RS 解码恢复
             let recovered = match decoder.reconstruct_data(&mut shards) {
