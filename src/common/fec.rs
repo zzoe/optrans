@@ -187,8 +187,7 @@ impl FecDecoder {
             .max()
             .ok_or_else(|| OptransError::RsDecode("无可用分片确定 shard_size".to_string()))?;
 
-        // 可用性掩码：None 或「当前列已超出其长度」的分片视为缺失（erasure）
-        let mut available: Vec<bool> = shards.iter().map(|s| s.is_some()).collect();
+        // 截短分片（长度 < shard_size）按长度升序排列，逐列解码时依次并入 erasures
         let mut shorts: Vec<(usize, usize)> = shards
             .iter()
             .enumerate()
@@ -200,17 +199,11 @@ impl FecDecoder {
             .collect();
         shorts.sort_unstable();
 
-        let mut erasures: Vec<u8> = available
-            .iter()
-            .enumerate()
-            .filter_map(|(j, ok)| if *ok { None } else { Some(j as u8) })
-            .collect();
-
         // 恢复后的 k 个数据分片
         let mut recovered: Vec<Vec<u8>> = vec![vec![0u8; shard_size]; k];
 
         // 全部分片完整（等长且无缺失）：直接复制数据分片
-        if erasures.is_empty() && shorts.is_empty() {
+        if shorts.is_empty() && shards.iter().take(k + m).all(|s| s.is_some()) {
             for (i, shard) in shards.iter().enumerate().take(k) {
                 if let Some(s) = shard {
                     recovered[i] = s.clone();
@@ -219,54 +212,142 @@ impl FecDecoder {
             return Ok(recovered);
         }
 
-        // 逐列解码：列号越过短分片长度后，把它并入 erasures
-        let mut msg = vec![0u8; k + m];
-        let mut next_short = 0usize;
-        for i in 0..shard_size {
-            while next_short < shorts.len() && shorts[next_short].0 <= i {
-                available[shorts[next_short].1] = false;
-                next_short += 1;
-                erasures = available
+        // 逐列解码，列之间完全独立：按列切块并行（实测逐列串行两组约 8s）
+        let shard_refs: Vec<Option<&[u8]>> = shards.iter().map(|s| s.as_deref()).collect();
+        let workers = column_worker_count(shard_size);
+        if workers <= 1 {
+            recovered = decode_shard_columns(
+                self.decoder,
+                &shard_refs,
+                &shorts,
+                k,
+                m,
+                0,
+                shard_size,
+            )?;
+        } else {
+            let chunk = shard_size.div_ceil(workers);
+            let ranges: Vec<(usize, usize)> = (0..workers)
+                .map(|t| (t * chunk, ((t + 1) * chunk).min(shard_size)))
+                .filter(|(lo, hi)| lo < hi)
+                .collect();
+            let parts: Vec<OptransResult<Vec<Vec<u8>>>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = ranges
                     .iter()
-                    .enumerate()
-                    .filter_map(|(j, ok)| if *ok { None } else { Some(j as u8) })
+                    .map(|&(lo, hi)| {
+                        let shard_refs = &shard_refs;
+                        let shorts = &shorts;
+                        let decoder = self.decoder;
+                        scope.spawn(move || {
+                            decode_shard_columns(decoder, shard_refs, shorts, k, m, lo, hi)
+                        })
+                    })
                     .collect();
-            }
-            if k + m - erasures.len() < k {
-                return Err(OptransError::RsDecode(format!(
-                    "FEC 重构失败: 第 {} 字节可用分片 {} 个，少于 {}（存在截短的分片）",
-                    i,
-                    k + m - erasures.len(),
-                    k
-                )));
-            }
-            // 构造 msg：可用分片取字节，缺失位置填 0
-            for (j, shard) in shards.iter().enumerate() {
-                msg[j] = match shard {
-                    Some(s) if available[j] => s[i],
-                    _ => 0,
-                };
-            }
-            // 解码（带已知 erasures）
-            let corrected = self
-                .decoder
-                .correct(&msg, Some(&erasures))
-                .map_err(|e| OptransError::RsDecode(format!("FEC 重构失败: {:?}", e)))?;
-            // 取前 k 字节作为数据
-            for (j, rec) in recovered.iter_mut().enumerate().take(k) {
-                rec[i] = corrected[j];
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("FEC 解码线程 panic"))
+                    .collect()
+            });
+            for (t, part) in parts.into_iter().enumerate() {
+                let part = part?;
+                let lo = ranges[t].0;
+                for (j, col) in part.into_iter().enumerate().take(k) {
+                    recovered[j][lo..lo + col.len()].copy_from_slice(&col);
+                }
             }
         }
 
         // 将恢复的分片写回 shards（便于区分已恢复与原有）
-        for &pos in &erasures {
-            if (pos as usize) < k {
-                shards[pos as usize] = Some(recovered[pos as usize].clone());
+        let erasure_positions: Vec<usize> = shards
+            .iter()
+            .enumerate()
+            .filter_map(|(j, s)| match s {
+                None => Some(j),
+                Some(v) if v.len() < shard_size => Some(j),
+                _ => None,
+            })
+            .collect();
+        for pos in erasure_positions {
+            if pos < k {
+                shards[pos] = Some(recovered[pos].clone());
             }
         }
 
         Ok(recovered)
     }
+}
+
+/// 并行解码的线程数：小分片（测试/短帧）保持单线程，避免线程开销
+fn column_worker_count(shard_size: usize) -> usize {
+    if shard_size < 8192 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+}
+
+/// 解码 `[lo, hi)` 列，返回 k 个数据分片在该列区间上的字节。
+///
+/// 可用性判定与串行版一致：None 或「当前列已超过其长度」的分片视为 erasure。
+fn decode_shard_columns(
+    decoder: Decoder,
+    shards: &[Option<&[u8]>],
+    shorts: &[(usize, usize)],
+    k: usize,
+    m: usize,
+    lo: usize,
+    hi: usize,
+) -> OptransResult<Vec<Vec<u8>>> {
+    // 起跑点之前就已截短的分片，整段区间内都不可用
+    let mut next_short = shorts.partition_point(|&(len, _)| len <= lo);
+    let mut erasures: Vec<u8> = shards
+        .iter()
+        .enumerate()
+        .filter_map(|(j, s)| match s {
+            None => Some(j as u8),
+            Some(v) if v.len() <= lo => Some(j as u8),
+            _ => None,
+        })
+        .collect();
+
+    let mut out: Vec<Vec<u8>> = vec![vec![0u8; hi - lo]; k];
+    let mut msg = vec![0u8; k + m];
+    for i in lo..hi {
+        // 列号越过短分片长度后，把它并入 erasures
+        while next_short < shorts.len() && shorts[next_short].0 <= i {
+            let idx = shorts[next_short].1 as u8;
+            if !erasures.contains(&idx) {
+                erasures.push(idx);
+            }
+            next_short += 1;
+        }
+        if k + m - erasures.len() < k {
+            return Err(OptransError::RsDecode(format!(
+                "FEC 重构失败: 第 {} 字节可用分片 {} 个，少于 {}（存在截短的分片）",
+                i,
+                k + m - erasures.len(),
+                k
+            )));
+        }
+        // 构造 msg：可用分片取字节，缺失位置填 0
+        for (j, shard) in shards.iter().enumerate() {
+            msg[j] = match shard {
+                Some(s) if s.len() > i => s[i],
+                _ => 0,
+            };
+        }
+        // 解码（带已知 erasures）
+        let corrected = decoder
+            .correct(&msg, Some(&erasures))
+            .map_err(|e| OptransError::RsDecode(format!("FEC 重构失败: {:?}", e)))?;
+        // 取前 k 字节作为数据
+        for (j, rec) in out.iter_mut().enumerate() {
+            rec[i - lo] = corrected[j];
+        }
+    }
+    Ok(out)
 }
 
 impl Default for FecDecoder {
@@ -435,6 +516,35 @@ mod tests {
         let recovered = decoder.reconstruct_data(&mut shards).unwrap();
         for (i, s) in recovered.iter().enumerate() {
             assert_eq!(s, &data[i], "分片 {} 恢复错误", i);
+        }
+    }
+
+    #[test]
+    fn test_fec_parallel_columns_recover() {
+        // 大分片走按列并行解码路径（shard_size ≥ 8192）：结果须与串行一致
+        let encoder = FecEncoder::new().unwrap();
+        let k = FEC_DATA_SHARDS;
+        let shard_size = 8192;
+        let data: Vec<Vec<u8>> = (0..k)
+            .map(|i| (0..shard_size).map(|j| ((i * 31 + j * 7) % 256) as u8).collect())
+            .collect();
+
+        let parity = encoder.encode(&data).unwrap();
+
+        let mut shards: Vec<Option<Vec<u8>>> = data.iter().cloned().map(Some).collect();
+        shards[3] = None;
+        shards[77] = None;
+        for (p, mut shard) in parity.into_iter().enumerate() {
+            if p == 0 {
+                shard.truncate(shard_size - 5);
+            }
+            shards.push(Some(shard));
+        }
+
+        let decoder = FecDecoder::new().unwrap();
+        let recovered = decoder.reconstruct_data(&mut shards).unwrap();
+        for (i, s) in recovered.iter().enumerate() {
+            assert_eq!(s, &data[i], "分片 {} 并行恢复错误", i);
         }
     }
 

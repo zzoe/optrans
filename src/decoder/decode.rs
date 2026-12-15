@@ -672,7 +672,33 @@ fn log_once_mode(mode: &EncodingMode, module_size: f64) {
     }
 }
 
-/// 自动模式载荷解码：二值优先，必要时按 16/8/4/2 级灰度重试
+/// 上一次成功解码的灰度级（0 = 尚未记录）。
+///
+/// 发送端在一次传输内灰度级固定，记住后下一帧可直接命中，
+/// 不必每帧都从 16 级开始白跑一遍整帧提取 + RS。
+static LAST_GOOD_GRAY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// 灰度级尝试顺序：上次成功级优先，其次 8（远程/视频链路默认）、
+/// 16（本地直连）、4、2。
+fn gray_level_order() -> Vec<u32> {
+    let last = LAST_GOOD_GRAY.load(std::sync::atomic::Ordering::Relaxed) as u32;
+    let mut order = Vec::with_capacity(4);
+    if crate::common::types::VALID_GRAY_LEVELS.contains(&last) {
+        order.push(last);
+    }
+    for &levels in &[8u32, 16, 4, 2] {
+        if !order.contains(&levels) {
+            order.push(levels);
+        }
+    }
+    order
+}
+
+fn remember_gray_level(levels: u32) {
+    LAST_GOOD_GRAY.store(levels as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 自动模式载荷解码：二值优先，必要时按灰度级依次重试
 ///
 /// 模式位只是提示，不能当硬门。远端视频编码的量化/抖动可能把该位抹成 0，
 /// 此时二值解码会因「8 bit/字节装不下」直接失败，灰度帧将永远被丢弃
@@ -680,6 +706,9 @@ fn log_once_mode(mode: &EncodingMode, module_size: f64) {
 ///
 /// 只在失败原因是**容量不足**时才回退到灰度：坏帧（RS 失败）不重试，
 /// 否则每帧要多跑 4 次模块提取 + RS，直接拖垮接收流水线。
+///
+/// 几何搜索只在「基础几何下所有灰度级都失败」时执行一次：灰度级猜错时
+/// 几何搜索没有意义（搜出来也过不了 RS），却是每帧几十次整帧提取的开销。
 fn decode_payload_auto(
     pixels: &[u8],
     img_width: i32,
@@ -698,13 +727,15 @@ fn decode_payload_auto(
         }
     }
 
-    // 由密到疏尝试：通道质量好时首选 16 级（帧数最少）
+    // 第一轮：基础几何下逐级尝试（不做几何搜索）
     let module_size = crate::decoder::extract::mean_module_size(loc);
     let mut tried: Vec<String> = Vec::new();
-    for &levels in crate::common::types::VALID_GRAY_LEVELS.iter().rev() {
+    let mut failed_levels: Vec<u32> = Vec::new();
+    for levels in gray_level_order() {
         let mode = EncodingMode::Gray(levels);
-        match decode_payload(pixels, img_width, img_height, loc, info, &mode) {
+        match decode_payload_at(pixels, img_width, img_height, loc, info, &mode) {
             Ok(p) => {
+                remember_gray_level(levels);
                 log_once_mode(&mode, module_size);
                 return Ok((mode, p));
             }
@@ -712,6 +743,7 @@ fn decode_payload_auto(
                 // 逐级记录失败原因：现场只能看到每 100 次一条的告警，
                 // 不写清各级结果就无法区分「没试」和「试了都不过 RS」
                 tried.push(format!("{}级:{}", levels, brief_error(&e)));
+                failed_levels.push(levels);
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -719,10 +751,22 @@ fn decode_payload_auto(
         }
     }
 
-    if tried.is_empty() {
-        return Err(first_err
-            .unwrap_or_else(|| OptransError::FrameDecode("载荷解码失败".to_string())));
+    // 第二轮：基础几何全败才做几何搜索（修正 modules_h 量化误差）
+    for &levels in &failed_levels {
+        let mode = EncodingMode::Gray(levels);
+        if let Some((_, payload)) =
+            search_refined_geometry(pixels, img_width, img_height, loc, info, &mode)
+        {
+            remember_gray_level(levels);
+            log_once_mode(&mode, module_size);
+            return Ok((mode, payload));
+        }
     }
+
+    let err = first_err
+        .unwrap_or_else(|| OptransError::FrameDecode("载荷解码失败".to_string()));
+    // 失败计数每 100 次一条告警，避免逐级失败把日志刷爆
+    note_decode_failure(&err);
     Err(OptransError::FrameDecode(format!(
         "各灰度级数均未通过 RS: {}",
         tried.join(" | ")
@@ -741,8 +785,9 @@ fn brief_error(e: &OptransError) -> String {
 
 /// 完整解码一帧（格式信息 + 载荷）
 ///
-/// `EncodingMode::Auto` 时先按模式位试二值，容量不足再依次尝试
-/// 16/8/4/2 级灰度，由载荷的 RS 校验裁决——灰度级数不在格式信息里
+/// `EncodingMode::Auto` 时先按模式位试二值，容量不足再按
+/// 「上次成功级 → 8 → 16 → 4 → 2」尝试灰度，由载荷的 RS 校验裁决
+/// ——灰度级数不在格式信息里
 /// （只有 1 bit 模式位），发送端可用 `--gray-levels` 按显示链路质量
 /// 调整级数，接收端无需同步配置。
 pub fn decode_frame(

@@ -118,6 +118,85 @@ fn cgimage_to_topdown(img: ffi::CGImageRef) -> OptransResult<(Vec<u8>, i32, i32)
     Ok((buf, w as i32, h as i32))
 }
 
+/// 从 CGImage 中裁剪 `(x, y, w, h)` 区域（top-down 原点在左上）
+///
+/// 坐标系约定与 `cgimage_to_topdown` 一致：不翻转 CTM，把整幅图像绘入
+/// 裁剪窗口时，用户坐标原点落在裁剪区左下角。
+/// 注意 `CGDisplayCreateImage` 本身无法按区域截取，这里省掉的是
+/// 全屏缓冲分配与整幅绘制后的内存拷贝，而非屏幕抓取本身。
+fn cgimage_crop_topdown(
+    img: ffi::CGImageRef,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> OptransResult<(Vec<u8>, i32, i32)> {
+    let full_w = unsafe { ffi::CGImageGetWidth(img) } as i32;
+    let full_h = unsafe { ffi::CGImageGetHeight(img) } as i32;
+    if full_w <= 0 || full_h <= 0 {
+        return Err(OptransError::Platform("CGImage 尺寸为 0".to_string()));
+    }
+
+    // 裁剪矩形收拢到图像范围内
+    let x0 = x.max(0).min(full_w);
+    let y0 = y.max(0).min(full_h);
+    let cw = (x + w).min(full_w) - x0;
+    let ch = (y + h).min(full_h) - y0;
+    if cw <= 0 || ch <= 0 {
+        return Err(OptransError::Platform(format!(
+            "裁剪区域无交集: ({}, {}, {}, {}), 图像 {}x{}",
+            x, y, w, h, full_w, full_h
+        )));
+    }
+
+    let bytes_per_row = cw as usize * 4;
+    let mut buf = vec![0u8; bytes_per_row * ch as usize];
+
+    let cs = unsafe { ffi::CGColorSpaceCreateDeviceRGB() };
+    if cs.is_null() {
+        return Err(OptransError::Platform("CGColorSpaceCreateDeviceRGB 失败".to_string()));
+    }
+    let ctx = unsafe {
+        ffi::CGBitmapContextCreate(
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            cw as usize,
+            ch as usize,
+            8,
+            bytes_per_row,
+            cs,
+            ffi::kCGImageAlphaNoneSkipFirst | ffi::kCGBitmapByteOrder32Little,
+        )
+    };
+    if ctx.is_null() {
+        unsafe { ffi::CGColorSpaceRelease(cs) };
+        return Err(OptransError::Platform("CGBitmapContextCreate 失败".to_string()));
+    }
+
+    unsafe {
+        // 不翻转 CTM：用户坐标 y 向上，把「距顶部 y0」换算成用户坐标原点
+        ffi::CGContextDrawImage(
+            ctx,
+            ffi::CGRect {
+                origin: ffi::CGPoint {
+                    x: -(x0 as f64),
+                    // 图像顶行（局内第 0 行）落在裁剪窗第 -y0 行：
+                    // 即 y_user = ch - full_h + y0，使局内行 j 恰为原图行 y0+j
+                    y: ch as f64 - full_h as f64 + y0 as f64,
+                },
+                size: ffi::CGSize {
+                    width: full_w as f64,
+                    height: full_h as f64,
+                },
+            },
+            img,
+        );
+        ffi::CFRelease(ctx as ffi::CFTypeRef);
+        ffi::CGColorSpaceRelease(cs);
+    }
+
+    Ok((buf, cw, ch))
+}
+
 /// 枚举活跃显示器
 fn active_displays() -> Vec<ffi::CGDirectDisplayID> {
     let mut ids = [0u32; MAX_DISPLAYS as usize];
@@ -160,6 +239,24 @@ pub fn capture_full_screen() -> OptransResult<(Vec<u8>, i32, i32)> {
         warn!("截屏内容近乎纯色，可能是缺少屏幕录制权限或屏幕被纯色窗口完全覆盖");
     }
     Ok(result)
+}
+
+/// 截取主显示器指定矩形区域 `(x, y, w, h)`（top-down 图像坐标）
+///
+/// 供接收端锁定帧位置后只取帧区像素，减少像素缓冲与后续扫描开销。
+/// 区域越界部分会被裁掉，完全无交集时返回错误。
+pub fn capture_region(x: i32, y: i32, w: i32, h: i32) -> OptransResult<(Vec<u8>, i32, i32)> {
+    check_screen_recording_permission();
+
+    let display = unsafe { ffi::CGMainDisplayID() };
+    let img_ptr = unsafe { ffi::CGDisplayCreateImage(display) };
+    if img_ptr.is_null() {
+        return Err(OptransError::Platform(
+            "CGDisplayCreateImage 失败（检查屏幕录制权限）".to_string(),
+        ));
+    }
+    let img = ImageGuard(img_ptr);
+    cgimage_crop_topdown(img.0, x, y, w, h)
 }
 
 /// 截取整个虚拟桌面（所有显示器拼接区域，top-down）

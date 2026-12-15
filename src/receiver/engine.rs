@@ -23,13 +23,16 @@ use crate::decoder::decode::{
     refine_frame_geometry, MIN_REFINE_PAYLOAD,
 };
 use crate::decoder::locate::{locate_frame_all_with_stats, LocateDiagnostics};
-use crate::platform::{self, capture_full_screen, capture_virtual_desktop};
+use crate::platform::{self, capture_full_screen, capture_region, capture_virtual_desktop};
 use crate::receiver::collect::FrameCollector;
 use crate::receiver::reassemble::FileAssembler;
 
 /// 解码任务队列积压上限（M10 背压）：超过后暂停提交新截屏帧，
 /// 防止 display loop 重绘风暴期间任务与像素缓冲堆积。
 const MAX_DECODE_QUEUE: usize = 8;
+
+/// 帧区截屏连续多少次格式信息解码失败后回退全屏（防止窗口移动后彻底失联）
+const REGION_FALLBACK_FAILS: u64 = 40;
 
 /// 链路质量度量：按「帧序号连续性」统计真实接收率。
 ///
@@ -593,6 +596,46 @@ fn warn_no_signal(start: std::time::Instant, last_warn: &mut Option<std::time::I
     );
 }
 
+/// 由帧位置推算截屏矩形（全屏图像坐标）。
+///
+/// Finder 中心距帧边缘约 3.5 个模块，另留 10 个模块余量吸收模块尺寸
+/// 估计误差与画面微移。面积收益不足 5% 时返回 None（保持全屏，
+/// 避免为几行像素引入坐标平移）。
+fn frame_capture_region(
+    loc: &FrameLocation,
+    img_w: i32,
+    img_h: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let ms = loc.tl.module_size;
+    if !ms.is_finite() || ms <= 0.5 {
+        return None;
+    }
+    let half = 13.5 * ms;
+    let x0 = (loc.tl.center_x.min(loc.bl.center_x) - half).floor().max(0.0) as i32;
+    let y0 = (loc.tl.center_y - half).floor().max(0.0) as i32;
+    let x1 = (loc.tr.center_x + half).ceil().min(img_w as f64) as i32;
+    let y1 = (loc.bl.center_y + half).ceil().min(img_h as f64) as i32;
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w < 64 || h < 64 {
+        return None;
+    }
+    let full = img_w as i64 * img_h as i64;
+    if (w as i64 * h as i64) * 100 > full * 95 {
+        return None;
+    }
+    Some((x0, y0, w, h))
+}
+
+/// 把帧位置从全屏坐标平移到裁剪图坐标
+fn shift_loc(loc: &FrameLocation, dx: f64, dy: f64) -> FrameLocation {
+    let mut out = loc.clone();
+    for p in [&mut out.tl, &mut out.tr, &mut out.bl] {
+        p.center_x -= dx;
+        p.center_y -= dy;
+    }
+    out
+}
+
 fn run_capture_loop(
     tx: mpsc::Sender<DecodedFrame>,
     done: &AtomicBool,
@@ -833,6 +876,10 @@ fn run_capture_loop(
     // 几乎不敏感，定位出的 modules_h 可能偏 ±10+ 模块；首个大载荷数据帧
     // 用严格 RS 解码裁决修正，后续所有帧复用正确位置。
     let mut geometry_refined = false;
+    // 帧区裁剪：几何精修完成后只截屏帧所在区域（虚拟桌面/多显示器不裁剪）。
+    // loc 始终保存全屏坐标，裁剪时按偏移量派生局部坐标。
+    let mut region: Option<(i32, i32, i32, i32)> = None;
+    let mut region_fmt_fail: u64 = 0;
     // 截屏耗时统计：发送端帧间隔 100ms，捕获慢于 100ms 就会结构性漏帧，
     // 而漏帧率直接决定 FEC 冗余能否压缩。现场只看「跳过 N 帧」无法区分
     // 是链路丢帧还是自身截屏拖慢，故每 25 帧报一次均值/峰值。
@@ -844,6 +891,10 @@ fn run_capture_loop(
     // 撕裂/残缺的截图本来就会被 collector 丢弃（不占位），所以跳过它们不影响
     // 成功率；省下的是重复帧占用的解码算力（实测约一半截图是同一帧）。
     let decoded_seqs: Arc<Mutex<HashSet<u16>>> = Arc::new(Mutex::new(HashSet::new()));
+    // 同一 seq 仍在解码队列/线程中时不再重复提交。
+    // 解码成功才会进入 decoded_seqs，而一次解码耗时通常大于截图间隔，
+    // 不记在途会让同一帧被并行解 2~3 次（重复的整帧提取 + RS）。
+    let inflight_seqs: Arc<Mutex<HashSet<u16>>> = Arc::new(Mutex::new(HashSet::new()));
     loop {
         if done.load(Ordering::SeqCst) {
             drop(tx);
@@ -851,14 +902,20 @@ fn run_capture_loop(
         }
 
         let cap_start = std::time::Instant::now();
-        let (pixels, img_w, img_h) = match if use_virtual_desktop {
-            capture_virtual_desktop()
-        } else {
-            capture_full_screen()
-        } {
+        let captured = match region {
+            Some((rx, ry, rw, rh)) => capture_region(rx, ry, rw, rh),
+            None if use_virtual_desktop => capture_virtual_desktop(),
+            None => capture_full_screen(),
+        };
+        let (pixels, img_w, img_h) = match captured {
             Ok(r) => r,
             Err(e) => {
-                warn!("截屏失败: {}，重试...", e);
+                // 帧区截屏失败则退回全屏，保证不影响后续接收
+                if region.take().is_some() {
+                    warn!("帧区截屏失败: {}，回退全屏截屏", e);
+                } else {
+                    warn!("截屏失败: {}，重试...", e);
+                }
                 continue;
             }
         };
@@ -879,10 +936,29 @@ fn run_capture_loop(
             );
         }
 
-        let info = match decode_format_info(&pixels, img_w, img_h, &loc) {
-            Ok(i) => i,
+        // 本张截图的帧位置：裁剪后需平移到裁剪图坐标
+        let loc_img = match region {
+            Some((rx, ry, _, _)) => shift_loc(&loc, rx as f64, ry as f64),
+            None => loc.clone(),
+        };
+        let info = match decode_format_info(&pixels, img_w, img_h, &loc_img) {
+            Ok(i) => {
+                region_fmt_fail = 0;
+                i
+            }
             Err(_) => {
                 fmt_fail += 1;
+                if region.is_some() {
+                    region_fmt_fail += 1;
+                    if region_fmt_fail >= REGION_FALLBACK_FAILS {
+                        warn!(
+                            "帧区截屏连续 {} 次格式信息失败，回退全屏截屏",
+                            region_fmt_fail
+                        );
+                        region = None;
+                        region_fmt_fail = 0;
+                    }
+                }
                 continue;
             }
         };
@@ -975,12 +1051,16 @@ fn run_capture_loop(
                 continue;
             }
             FrameType::Data | FrameType::FecParity => {
-                // 该 seq 已成功解出 → 重复截图不再占用解码线程池
-                if decoded_seqs
+                // 该 seq 已成功解出或仍在解码中 → 重复截图不再占用解码线程池
+                let blocked = decoded_seqs
                     .lock()
                     .map(|s| s.contains(&info.frame_sequence))
                     .unwrap_or(false)
-                {
+                    || inflight_seqs
+                        .lock()
+                        .map(|s| s.contains(&info.frame_sequence))
+                        .unwrap_or(false);
+                if blocked {
                     continue;
                 }
                 // 首个大载荷数据帧：几何精修（一次性修正 modules_h）
@@ -991,7 +1071,7 @@ fn run_capture_loop(
                 {
                     geometry_refined = true;
                     if let Some(refined) = refine_frame_geometry(
-                        &pixels, img_w, img_h, &loc, &info, &EncodingMode::Auto,
+                        &pixels, img_w, img_h, &loc_img, &info, &EncodingMode::Auto,
                     ) {
                         if refined.modules_h != loc.modules_h {
                             info!(
@@ -1001,11 +1081,34 @@ fn run_capture_loop(
                             loc = refined;
                         }
                     }
+                    // 几何精确后启用帧区截屏（虚拟桌面可能跨屏，不裁剪）
+                    if !use_virtual_desktop && region.is_none() {
+                        region = frame_capture_region(&loc, img_w, img_h);
+                        if let Some((rx, ry, rw, rh)) = region {
+                            info!(
+                                "帧区截屏: ({}, {}) {}x{}，占全屏 {:.0}%",
+                                rx,
+                                ry,
+                                rw,
+                                rh,
+                                rw as f64 * rh as f64 * 100.0 / (img_w as f64 * img_h as f64)
+                            );
+                        }
+                    }
                 }
                 let pixels_arc = Arc::new(pixels);
                 let tx_c = tx.clone();
-                let lloc = loc.clone();
+                // 精修后 loc 可能已更新，这里按当前区域重新派生局部坐标
+                let lloc = match region {
+                    Some((rx, ry, _, _)) => shift_loc(&loc, rx as f64, ry as f64),
+                    None => loc.clone(),
+                };
                 let seq_c = Arc::clone(&decoded_seqs);
+                let inflight_c = Arc::clone(&inflight_seqs);
+                let seq = info.frame_sequence;
+                if let Ok(mut s) = inflight_seqs.lock() {
+                    s.insert(seq);
+                }
                 // M10: 背压——解码队列积压时暂停提交新任务，
                 // 防止 display loop 风暴期间任务与像素缓冲堆积。
                 while pool.queued_count() > MAX_DECODE_QUEUE {
@@ -1016,7 +1119,13 @@ fn run_capture_loop(
                     thread::sleep(std::time::Duration::from_millis(10));
                 }
                 pool.execute(move || {
-                    if let Ok(frame) = decode_frame(&pixels_arc, img_w, img_h, &lloc, &EncodingMode::Auto) {
+                    let result =
+                        decode_frame(&pixels_arc, img_w, img_h, &lloc, &EncodingMode::Auto);
+                    // 无论成败都移出在途集合：失败时允许下一张截图重试
+                    if let Ok(mut s) = inflight_c.lock() {
+                        s.remove(&seq);
+                    }
+                    if let Ok(frame) = result {
                         if !frame.payload.is_empty() {
                             if let Ok(mut set) = seq_c.lock() {
                                 set.insert(frame.frame_sequence);

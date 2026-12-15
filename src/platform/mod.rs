@@ -54,6 +54,20 @@ pub fn capture_full_screen() -> OptransResult<ScreenBuffer> {
     }
 }
 
+/// 截取主显示器指定矩形区域 `(x, y, w, h)`（4 字节/像素，top-down）
+///
+/// 接收端锁定帧位置后可只取帧区像素；越界部分被裁掉。
+pub fn capture_region(x: i32, y: i32, w: i32, h: i32) -> OptransResult<ScreenBuffer> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::capture::capture_region(x, y, w, h)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::capture::capture_region(x, y, w, h)
+    }
+}
+
 /// 截取整个虚拟桌面（所有显示器拼接区域，多显示器环境）
 pub fn capture_virtual_desktop() -> OptransResult<ScreenBuffer> {
     #[cfg(target_os = "windows")]

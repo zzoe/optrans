@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use log::info;
+use log::{debug, info};
 
 use crate::common::error::{OptransError, OptransResult};
 use crate::common::fec::FecDecoder;
@@ -245,6 +245,29 @@ impl FrameCollector {
                 continue;
             }
 
+            // 先做可用性判断再构造分片：不够的组直接等下一个重传分片，
+            // 否则每收到一个校验分片都要 clone 一整组数据分片（k × shard_size），
+            // 而且旧实现用 return Err 会让一个缺口组挡住后面本可恢复的组。
+            let group_len = group_end - group_start;
+            let received_data = (group_start..group_end)
+                .filter(|i| self.data_blocks.contains_key(&(*i as u32)))
+                .count();
+            let received_parity = (0..m)
+                .filter(|p| self.parity_shards.contains_key(&(g as u16, *p as u16)))
+                .count();
+            if received_data + received_parity < group_len {
+                debug!(
+                    "FEC 组 {}/{} 暂不可恢复（数据 {}/{}、校验 {}/{}），等待重传",
+                    g + 1,
+                    num_groups,
+                    received_data,
+                    group_len,
+                    received_parity,
+                    m
+                );
+                continue;
+            }
+
             // 构造分片数组：前 k 个是数据分片，后 m 个是校验分片
             let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(k + m);
 
@@ -268,25 +291,6 @@ impl FrameCollector {
             for p in 0..m {
                 let shard = self.parity_shards.get(&(g as u16, p as u16));
                 shards.push(shard.cloned());
-            }
-
-            // 诊断：重建要求「实际收到的数据块 + 校验分片 ≥ 本组数据块数」。
-            // 不足 k 的组会用零分片补齐（发送端也是零分片编码），这些零分片
-            // 计入 FecDecoder 的 present——直接透传会打出
-            // 「已收到 126 分片，至少需要 128」这种自相矛盾的数字
-            // （实测：2 块的小文件两块全丢、校验帧全丢时就是这样）。
-            let group_len = group_end - group_start;
-            let received_data = (group_start..group_end)
-                .filter(|i| self.data_blocks.contains_key(&(*i as u32)))
-                .count();
-            let received_parity = (0..m)
-                .filter(|p| self.parity_shards.contains_key(&(g as u16, *p as u16)))
-                .count();
-            if received_data + received_parity < group_len {
-                return Err(OptransError::FrameDecode(format!(
-                    "FEC 恢复组 {} 失败: 已收到数据块 {}/{}、校验分片 {}/{}，至少需要 {} 个可用分片",
-                    g, received_data, group_len, received_parity, m, group_len
-                )));
             }
 
             info!(

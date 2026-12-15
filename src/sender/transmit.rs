@@ -273,11 +273,12 @@ impl RateController {
 pub fn run_send(
     path: PathBuf,
     gray_levels: u32,
+    module_pixels: u32,
     interval_ms: u64,
     feedback: Option<crate::platform::feedback_channel::FeedbackConfig>,
     parity_shards_per_group: u16,
 ) -> OptransResult<()> {
-    let module_pixels = constants::MODULE_PIXELS_DEFAULT;
+    crate::common::types::validate_module_pixels(module_pixels)?;
     let frame_margin = constants::FRAME_MARGIN_PX_DEFAULT;
     let enable_heartbeat = true;
 
@@ -990,6 +991,7 @@ fn build_parity_shards_streaming(
 pub fn run_send(
     _path: PathBuf,
     _gray_levels: u32,
+    _module_pixels: u32,
     _frame_interval_ms: u64,
     _feedback: Option<crate::platform::feedback_channel::FeedbackConfig>,
     _parity_shards_per_group: u16,

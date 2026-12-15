@@ -19,11 +19,11 @@ fn main() -> OptransResult<()> {
     let cmd = cli::parse_command();
 
     match cmd {
-        Command::Send { path, gray_levels, frame_interval_ms, feedback, fec_parity, feedback_timeout_ms } => {
-            validate_module_pixels(constants::MODULE_PIXELS_DEFAULT)?;
+        Command::Send { path, gray_levels, module_pixels, frame_interval_ms, feedback, fec_parity, feedback_timeout_ms } => {
+            validate_module_pixels(module_pixels)?;
             info!("发送模式");
             info!("  文件: {:?}", path);
-            info!("  模块像素: {}", constants::MODULE_PIXELS_DEFAULT);
+            info!("  模块像素: {}", module_pixels);
             info!("  帧间隔: {}ms", frame_interval_ms);
             info!("  帧边距: {}px", constants::FRAME_MARGIN_PX_DEFAULT);
             info!("  灰度级数: {}", gray_levels);
@@ -39,6 +39,7 @@ fn main() -> OptransResult<()> {
                 optrans::sender::transmit::run_send(
                     path,
                     gray_levels,
+                    module_pixels,
                     frame_interval_ms,
                     Some(cfg),
                     parity,
@@ -47,6 +48,7 @@ fn main() -> OptransResult<()> {
                 optrans::sender::transmit::run_send(
                     path,
                     gray_levels,
+                    module_pixels,
                     frame_interval_ms,
                     None,
                     parity,

@@ -133,6 +133,17 @@ pub fn capture_screen(x: i32, y: i32, w: i32, h: i32) -> OptransResult<(Vec<u8>,
     r.map(|p| (p.0, p.1, p.2, 3))
 }
 
+/// 截取主显示器指定矩形区域 `(x, y, w, h)`（top-down 图像坐标）
+///
+/// 供接收端锁定帧位置后只取帧区像素；参数越界交由 BitBlt 处理。
+pub fn capture_region(x: i32, y: i32, w: i32, h: i32) -> OptransResult<(Vec<u8>, i32, i32)> {
+    if w <= 0 || h <= 0 {
+        return Err(OptransError::Win32(format!("截屏区域无效: {}×{}", w, h)));
+    }
+    let (pixels, pw, ph, _method) = capture_screen(x, y, w, h)?;
+    Ok((pixels, pw, ph))
+}
+
 /// 主显示器尺寸（物理像素）
 pub fn screen_size() -> (i32, i32) {
     let w = unsafe { ffi::GetSystemMetrics(ffi::SM_CXSCREEN) };

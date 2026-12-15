@@ -1,8 +1,8 @@
 //! CLI 参数定义
 //!
 //! 用户仅需指定 send/receive + 文件路径。
-//! 大多数调优参数（模块像素、帧间隔等）为程序内部常量；
-//! 灰度级数可按显示链路质量调整（`send --gray-levels`）。
+//! 模块像素、灰度级数等可按显示链路质量调整（`send --module-pixels`、
+//! `send --gray-levels`），其余调优参数为程序内部常量。
 
 use clap::{Parser, Subcommand};
 
@@ -26,6 +26,11 @@ pub enum Command {
         /// 本地显示器直连可用 16（帧数最少）。
         #[arg(long, default_value_t = crate::common::constants::GRAY_LEVELS_DEFAULT)]
         gray_levels: u32,
+        /// 每模块像素数（默认 4）。远程桌面链路若做了客户端缩放，可试 3 或 2
+        /// 换取更高容量的帧（接收端会从 finder 自动估算，无需同步参数）。
+        #[arg(long, default_value_t = crate::common::constants::MODULE_PIXELS_DEFAULT,
+              value_parser = clap::value_parser!(u32).range(2..=16))]
+        module_pixels: u32,
         /// 每帧驻留毫秒数（默认 200）。远程桌面客户端画完一整屏需要时间，
         /// 实测 3420×2224 客户区下 100ms(10fps) 仅约 21% 截图可用；
         /// 200ms 时格式信息失败 0/2500、接近 100% 可解。启用 --feedback 后
