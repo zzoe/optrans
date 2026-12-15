@@ -83,9 +83,10 @@ unsafe extern "C" {
     // 截屏
     pub fn CGDisplayCreateImage(display: CGDirectDisplayID) -> CGImageRef;
 
-    // CGImage 属性与释放
+    // CGImage 属性、裁剪与释放
     pub fn CGImageGetWidth(image: CGImageRef) -> usize;
     pub fn CGImageGetHeight(image: CGImageRef) -> usize;
+    pub fn CGImageCreateWithImageInRect(image: CGImageRef, rect: CGRect) -> CGImageRef;
     pub fn CGImageRelease(image: CGImageRef);
 
     // 位图上下文（像素格式转换）

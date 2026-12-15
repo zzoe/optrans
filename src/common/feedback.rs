@@ -384,6 +384,15 @@ impl FeedbackSnapshot {
                 } else {
                     self.session_id = Some(*session_id);
                 }
+                // 同一文件重复传输时 session_id 不变（sha256 派生），而接收端
+                // 每次从 seq=1 重新计数：见到很小的序号且低于当前基线，说明
+                // 接收端重启，重置单调基线，否则新一轮反馈会被旧残留全部挡掉。
+                if self.has_report && *report_seq < self.report_seq && *report_seq <= 2 {
+                    self.has_report = false;
+                    self.report_seq = 0;
+                    self.deficits.clear();
+                    self.missing.clear();
+                }
                 // seq 单调：丢弃旧快照与重复
                 if self.has_report && *report_seq <= self.report_seq {
                     return false;
@@ -632,6 +641,25 @@ mod tests {
         let clean = sample_report(6, vec![]);
         assert!(snap.ingest(&clean));
         assert!(snap.is_clean());
+    }
+
+    #[test]
+    fn snapshot_restart_resets_seq() {
+        // 同一文件二次传输：session 相同，接收端 report_seq 从 1 重新开始，
+        // 旧残留的较大 seq 不应挡住新一轮反馈。
+        let mut snap = FeedbackSnapshot::new();
+        assert!(snap.ingest(&sample_report(37, vec![])));
+        assert_eq!(snap.report_seq(), 37);
+
+        assert!(snap.ingest(&sample_report(1, vec![])));
+        assert_eq!(snap.report_seq(), 1);
+        assert!(snap.ingest(&sample_report(2, vec![])));
+        assert_eq!(snap.report_seq(), 2);
+        // 中间序号仍按单调规则丢弃
+        let mut snap2 = FeedbackSnapshot::new();
+        snap2.ingest(&sample_report(10, vec![]));
+        assert!(!snap2.ingest(&sample_report(5, vec![])));
+        assert_eq!(snap2.report_seq(), 10);
     }
 
     #[test]

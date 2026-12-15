@@ -30,8 +30,17 @@ use crate::platform::win32::window::SenderWindow;
 
 use log::{debug, info, warn};
 
-/// 首帧 / 末帧驻留时间（ms）
-const BOUNDARY_DWELL_MS: u64 = 100;
+/// 反馈模式下等待接收端锁定 meta 的上限；期间按 META_RESEND_MS 循环重画 meta。
+/// 接收端 Phase 1 的全屏扫描可能刚好错过一次 100ms 的 meta，重发让锁定
+/// 不再依赖扫描窗口与 meta 显示窗口的「巧合重叠」。
+const META_LOCK_TIMEOUT_MS: u64 = 5000;
+
+/// meta 重发间隔（接收端一次全屏扫描通常 <300ms，此间隔保证 5s 内多次采样）
+const META_RESEND_MS: u64 = 250;
+
+/// 无反馈模式没有锁定信号，无法循环重发；把单次驻留从 100ms 拉长到 600ms，
+/// 让接收端 Phase 1 的全屏扫描（单轮可能 >100ms）至少有一次完整覆盖机会。
+const META_DWELL_NO_FEEDBACK_MS: u64 = 600;
 
 /// EOT 帧驻留时间（ms）
 ///
@@ -116,9 +125,29 @@ struct FeedbackLink {
 
 #[cfg(target_os = "windows")]
 impl FeedbackLink {
-    fn start() -> Self {
+    /// `expected_session`: 本次文件会话标识（meta.sha256 前 4 字节）。
+    /// 只接受该会话的报文，避免剪贴板里上一轮残留的 REPORT 被误当成本次
+    /// 锁定信号（否则会提前开跑并把会话绑定到旧 id，后续真实反馈全被丢弃）。
+    fn start(expected_session: u32) -> (Self, u16) {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Mutex;
+
+        // 先同步读一次当前剪贴板，记录本会话残留 REPORT 的序号作为基线。
+        // 只有出现「与基线不同」的序号才算接收端真正开始回报（锁定），
+        // 避免上一轮同文件传输留下的 REPORT 被误当成本轮锁定信号。
+        let baseline_seq = {
+            use crate::platform::feedback_channel::FeedbackChannel;
+            let ch = crate::platform::feedback_channel::ClipboardChannel::default_for_platform();
+            match ch.try_recv() {
+                Ok(Some(crate::common::feedback::FeedbackMsg::Report {
+                    session_id,
+                    report_seq,
+                    ..
+                })) if session_id == expected_session => report_seq,
+                _ => 0,
+            }
+        };
+
         let snapshot = Arc::new(Mutex::new(crate::common::feedback::FeedbackSnapshot::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let snap = Arc::clone(&snapshot);
@@ -131,6 +160,11 @@ impl FeedbackLink {
             while !st.load(Ordering::SeqCst) {
                 match channel.try_recv() {
                     Ok(Some(msg)) => {
+                        // 只处理本次会话的报文；无会话字段的 HELLO/RATE 不进快照
+                        if msg.session_id() != Some(expected_session) {
+                            thread::sleep(std::time::Duration::from_millis(50));
+                            continue;
+                        }
                         let mut g = snap.lock().unwrap();
                         let before = g.report_seq();
                         if g.ingest(&msg) && g.report_seq() != before {
@@ -154,11 +188,14 @@ impl FeedbackLink {
                 thread::sleep(std::time::Duration::from_millis(50));
             }
         });
-        Self {
-            snapshot,
-            stop,
-            handle: Some(handle),
-        }
+        (
+            Self {
+                snapshot,
+                stop,
+                handle: Some(handle),
+            },
+            baseline_seq,
+        )
     }
 
     fn snapshot(&self) -> Arc<std::sync::Mutex<crate::common::feedback::FeedbackSnapshot>> {
@@ -398,6 +435,27 @@ pub fn run_send(
         total_data_frames + total_parity_frames
     );
 
+    // ── 反馈链路：传输前启动（meta 锁定握手 + 速率闭环全程可用）──
+    // baseline: 启动瞬间剪贴板里本会话残留 REPORT 的序号，锁定判定要等序号变化
+    let mut lock_baseline = 0u16;
+    let fb_link = if feedback.is_some() {
+        // 会话标识与接收端一致：meta.sha256 前 4 字节（LE）
+        let session_id = u32::from_le_bytes([
+            scan.sha256[0],
+            scan.sha256[1],
+            scan.sha256[2],
+            scan.sha256[3],
+        ]);
+        let (link, baseline) = FeedbackLink::start(session_id);
+        lock_baseline = baseline;
+        if baseline != 0 {
+            info!("剪贴板存在本文件上一轮的反馈残留（report_seq={}），等待新回报", baseline);
+        }
+        Some(link)
+    } else {
+        None
+    };
+
     // ── 发送元数据帧（始终二值渲染） ──
     if !window.process_messages() {
         info!("用户中止发送");
@@ -425,20 +483,63 @@ pub fn run_send(
             &meta_gray_config,
             false,
         );
-        window.update_bitmap(&pixels);
         progress_sent += 1;
-        window.update_progress(&crate::sender::progress::ProgressView {
-            sent: progress_sent,
-            total: progress_total,
-            missing_blocks: &[],
-            total_blocks,
-        });
-        debug!("  [META] seq={}", meta_frame.sequence());
 
-        info!("□ 元数据帧已显示，{}ms 后开始发送...", BOUNDARY_DWELL_MS);
-        if !window.wait_with_message_pump(BOUNDARY_DWELL_MS) {
-            info!("用户中止发送");
-            return Ok(());
+        // 反馈模式：循环重画 meta，直到收到本次会话的首份 REPORT（=接收端已锁定）
+        // 或超过 META_LOCK_TIMEOUT_MS；无反馈时保持原单次驻留行为。
+        let lock_deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(META_LOCK_TIMEOUT_MS);
+        let mut shown = 0u32;
+        loop {
+            window.update_bitmap(&pixels);
+            window.update_progress(&crate::sender::progress::ProgressView {
+                sent: progress_sent,
+                total: progress_total,
+                missing_blocks: &[],
+                total_blocks,
+            });
+            shown += 1;
+            if shown == 1 {
+                debug!("  [META] seq={}", meta_frame.sequence());
+            }
+
+            let Some(link) = &fb_link else {
+                info!(
+                    "□ 元数据帧已显示，{}ms 后开始发送（无反馈：无法确认锁定）...",
+                    META_DWELL_NO_FEEDBACK_MS
+                );
+                if !window.wait_with_message_pump(META_DWELL_NO_FEEDBACK_MS) {
+                    info!("用户中止发送");
+                    return Ok(());
+                }
+                break;
+            };
+
+            let seq = link.peek().0;
+            if seq != 0 && seq != lock_baseline {
+                info!("✅ 接收端已锁定（meta 第 {} 次显示）", shown);
+                break;
+            }
+            if shown == 1 {
+                info!(
+                    "□ 元数据帧已显示，等待接收端锁定（最长 {}ms，每 {}ms 重发）...",
+                    META_LOCK_TIMEOUT_MS, META_RESEND_MS
+                );
+            }
+            let left = lock_deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u64;
+            if left == 0 {
+                warn!(
+                    "等待接收端锁定超时（{}ms），继续发送数据帧（未锁定则接收端无法收全）",
+                    META_LOCK_TIMEOUT_MS
+                );
+                break;
+            }
+            if !window.wait_with_message_pump(META_RESEND_MS.min(left)) {
+                info!("用户中止发送");
+                return Ok(());
+            }
         }
     }
 
@@ -525,13 +626,6 @@ pub fn run_send(
         }
         // render_tx dropped → display loop 的 rx.recv() 返回 Err
     });
-
-    // ── 反馈链路：传输前启动（速率闭环全程可用）──
-    let fb_link = if feedback.is_some() {
-        Some(FeedbackLink::start())
-    } else {
-        None
-    };
 
     // display loop: 严格串行，按自适应间隔显示
     // 反馈启用时：每收到新 REPORT 用 quality 调整间隔（AIMD 速率闭环，

@@ -120,10 +120,9 @@ fn cgimage_to_topdown(img: ffi::CGImageRef) -> OptransResult<(Vec<u8>, i32, i32)
 
 /// 从 CGImage 中裁剪 `(x, y, w, h)` 区域（top-down 原点在左上）
 ///
-/// 坐标系约定与 `cgimage_to_topdown` 一致：不翻转 CTM，把整幅图像绘入
-/// 裁剪窗口时，用户坐标原点落在裁剪区左下角。
-/// 注意 `CGDisplayCreateImage` 本身无法按区域截取，这里省掉的是
-/// 全屏缓冲分配与整幅绘制后的内存拷贝，而非屏幕抓取本身。
+/// 用 `CGImageCreateWithImageInRect` 取子图（rect 为图像像素坐标、原点在
+/// 左上），再按统一约定绘入 `cw×ch` 上下文：不翻转 CTM，子图顶部落在内存首行。
+/// `CGDisplayCreateImage` 仍会生成整屏图像，这里省掉的是整幅绘制与像素拷贝。
 fn cgimage_crop_topdown(
     img: ffi::CGImageRef,
     x: i32,
@@ -149,6 +148,26 @@ fn cgimage_crop_topdown(
         )));
     }
 
+    let sub_ptr = unsafe {
+        ffi::CGImageCreateWithImageInRect(
+            img,
+            ffi::CGRect {
+                origin: ffi::CGPoint {
+                    x: x0 as f64,
+                    y: y0 as f64,
+                },
+                size: ffi::CGSize {
+                    width: cw as f64,
+                    height: ch as f64,
+                },
+            },
+        )
+    };
+    if sub_ptr.is_null() {
+        return Err(OptransError::Platform("CGImageCreateWithImageInRect 失败".to_string()));
+    }
+    let sub = ImageGuard(sub_ptr);
+
     let bytes_per_row = cw as usize * 4;
     let mut buf = vec![0u8; bytes_per_row * ch as usize];
 
@@ -173,22 +192,16 @@ fn cgimage_crop_topdown(
     }
 
     unsafe {
-        // 不翻转 CTM：用户坐标 y 向上，把「距顶部 y0」换算成用户坐标原点
         ffi::CGContextDrawImage(
             ctx,
             ffi::CGRect {
-                origin: ffi::CGPoint {
-                    x: -(x0 as f64),
-                    // 图像顶行（局内第 0 行）落在裁剪窗第 -y0 行：
-                    // 即 y_user = ch - full_h + y0，使局内行 j 恰为原图行 y0+j
-                    y: ch as f64 - full_h as f64 + y0 as f64,
-                },
+                origin: ffi::CGPoint { x: 0.0, y: 0.0 },
                 size: ffi::CGSize {
-                    width: full_w as f64,
-                    height: full_h as f64,
+                    width: cw as f64,
+                    height: ch as f64,
                 },
             },
-            img,
+            sub.0,
         );
         ffi::CFRelease(ctx as ffi::CFTypeRef);
         ffi::CGColorSpaceRelease(cs);

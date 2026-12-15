@@ -34,6 +34,11 @@ const MAX_DECODE_QUEUE: usize = 8;
 /// 帧区截屏连续多少次格式信息解码失败后回退全屏（防止窗口移动后彻底失联）
 const REGION_FALLBACK_FAILS: u64 = 40;
 
+/// Phase 2 连续多少次格式信息失败后重新全屏扫描找帧。
+/// 覆盖发送端窗口被拖动、远程会话分辨率变化、全屏切换等「帧位置失效」场景，
+/// 否则锁定后的 loc 会被永久复用，只能重启接收端。
+const RELOCK_FMT_FAILS: u64 = 100;
+
 /// 链路质量度量：按「帧序号连续性」统计真实接收率。
 ///
 /// 与旧 window_ok/window_total（只数成功摄入的数据块 vs 数据块+parity）
@@ -165,6 +170,8 @@ fn run_aggregator(
     let fb_config = feedback.clone();
     // 帧驱动周期：每 N 个新帧上报一次
     let mut frames_since_report: usize = 0;
+    // 损坏帧计数：逐帧 warn 会刷屏，改为首次 + 每 50 帧提示一次
+    let mut invalid_frames: u64 = 0;
 
     loop {
         match rx.recv() {
@@ -190,6 +197,18 @@ fn run_aggregator(
                             reporter_opt = Some(crate::receiver::reporter::FeedbackReporter::new(ch, sid));
                             let _ = cfg;
                             info!("反馈通道就绪，session_id=0x{:08X}", sid);
+                            // 立即回报一次：发送端把本会话首份 REPORT 当作「已锁定」信号，
+                            // 收到后停止循环重发 meta，开始发数据帧。
+                            if let Some(r) = reporter_opt.as_mut() {
+                                let (ok, tot) = quality.window();
+                                match r.report(&collector, ok, tot) {
+                                    Ok(()) => info!(
+                                        "已回报锁定（report_seq={}），等待发送端开始发送数据",
+                                        r.report_seq()
+                                    ),
+                                    Err(e) => warn!("回报锁定失败: {}", e),
+                                }
+                            }
                         }
                     }
                     Ok(IngestResult::NewBlock(idx)) => {
@@ -233,7 +252,13 @@ fn run_aggregator(
                     Ok(IngestResult::Duplicate) => { /* skip */ }
                     // Invalid：帧格式损坏，整帧丢弃（由 FEC 兜底）
                     Ok(IngestResult::Invalid) => {
-                        warn!("帧格式损坏，已丢弃（交由 FEC 恢复）");
+                        invalid_frames += 1;
+                        if invalid_frames == 1 || invalid_frames % 50 == 0 {
+                            warn!(
+                                "帧格式损坏，已累计丢弃 {} 帧（交由 FEC 恢复）",
+                                invalid_frames
+                            );
+                        }
                     }
                     Err(e) => {
                         warn!("帧处理失败: {}", e);
@@ -649,6 +674,7 @@ fn run_capture_loop(
     let mut use_virtual_desktop = false;
     let scan_start = std::time::Instant::now();
     let mut last_warn: Option<std::time::Instant> = None;
+    let mut warned_long_wait = false;
     loop {
         if done.load(Ordering::SeqCst) {
             drop(tx);
@@ -842,6 +868,11 @@ fn run_capture_loop(
             diag.push_str(&format!(" | 前{}候选: {}", top.len(), top.join(" ; ")));
         }
         warn_no_signal(scan_start, &mut last_warn, &diag);
+        // 无人值守场景下明确提示一次长时间空转（仍继续扫描，Ctrl+C 退出）
+        if !warned_long_wait && scan_start.elapsed().as_secs() >= 600 {
+            warned_long_wait = true;
+            warn!("已等待 10 分钟仍未检测到发送端信号，仍在持续扫描（Ctrl+C 退出）");
+        }
     }
     let mut loc = meta_loc.unwrap();
     // 帧几何一次性输出：模块尺寸决定灰度采样窗口，也决定灰度级数能开到多少，
@@ -880,6 +911,8 @@ fn run_capture_loop(
     // loc 始终保存全屏坐标，裁剪时按偏移量派生局部坐标。
     let mut region: Option<(i32, i32, i32, i32)> = None;
     let mut region_fmt_fail: u64 = 0;
+    // 连续格式信息失败计数：达到阈值后重新扫描锁定帧位置（自愈窗口移动）
+    let mut fmt_fail_streak: u64 = 0;
     // 截屏耗时统计：发送端帧间隔 100ms，捕获慢于 100ms 就会结构性漏帧，
     // 而漏帧率直接决定 FEC 冗余能否压缩。现场只看「跳过 N 帧」无法区分
     // 是链路丢帧还是自身截屏拖慢，故每 25 帧报一次均值/峰值。
@@ -944,10 +977,12 @@ fn run_capture_loop(
         let info = match decode_format_info(&pixels, img_w, img_h, &loc_img) {
             Ok(i) => {
                 region_fmt_fail = 0;
+                fmt_fail_streak = 0;
                 i
             }
             Err(_) => {
                 fmt_fail += 1;
+                fmt_fail_streak += 1;
                 if region.is_some() {
                     region_fmt_fail += 1;
                     if region_fmt_fail >= REGION_FALLBACK_FAILS {
@@ -957,6 +992,38 @@ fn run_capture_loop(
                         );
                         region = None;
                         region_fmt_fail = 0;
+                    }
+                }
+                // 全屏也连续失败：帧可能已移动/分辨率变化，重新扫描定位
+                if region.is_none() && fmt_fail_streak >= RELOCK_FMT_FAILS {
+                    fmt_fail_streak = 0;
+                    match scan_frame() {
+                        Ok((sp, sw, sh, cands, is_virtual)) => {
+                            let found = cands.iter().find_map(|(cand, _)| {
+                                decode_format_info(&sp, sw, sh, cand)
+                                    .ok()
+                                    .map(|_| cand.clone())
+                            });
+                            match found {
+                                Some(new_loc) => {
+                                    info!(
+                                        "重新锁定帧位置: {}x{} 模块（原 {}x{}），继续接收",
+                                        new_loc.modules_w,
+                                        new_loc.modules_h,
+                                        loc.modules_w,
+                                        loc.modules_h
+                                    );
+                                    loc = new_loc;
+                                    use_virtual_desktop = is_virtual;
+                                    geometry_refined = false;
+                                }
+                                None => warn!(
+                                    "连续 {} 次未识别到帧，重新扫描也未找到可解码候选",
+                                    RELOCK_FMT_FAILS
+                                ),
+                            }
+                        }
+                        Err(e) => warn!("重新扫描帧位置失败: {}", e),
                     }
                 }
                 continue;
