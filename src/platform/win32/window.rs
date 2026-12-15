@@ -96,8 +96,13 @@ unsafe extern "system" fn wnd_proc(
                     if w > 0 && h > 0 && w == ctx.width && h == ctx.height {
                         // 只 blit 脏矩形（= 帧图案区域）：边距恒为黑，
                         // 整窗 blit 每帧要拷 2163×1260×4 ≈ 10.9MB，实测
-                        // 把 200ms 节拍拖成 240ms。顶部到下的 DIB 用
-                        // ySrc/startScan 都取脏区上边即可。
+                        // 把 200ms 节拍拖成 240ms。
+                        //
+                        // 源行必须由指针显式推进：自上而下 DIB 下 ySrc 与
+                        // uStartScan 的语义不叠加（实测两者都传 y0 等效于从
+                        // 缓冲区第 0 行取源，帧区整体下移 ui_band+margin，
+                        // 顶部多出一条进度带、帧底被裁）。这里把指针移到第
+                        // y0 行，ySrc/startScan 一律传 0，任何解释下都对。
                         let pr = ps.rcPaint;
                         let x0 = pr.left.max(0);
                         let y0 = pr.top.max(0);
@@ -107,11 +112,12 @@ unsafe extern "system" fn wnd_proc(
                             let dirty_w = (x1 - x0) as ffi::DWORD;
                             let dirty_h = (y1 - y0) as ffi::DWORD;
 
-                            // 构建 BITMAPINFO（仍描述整幅位图，保证 stride 正确）
+                            // 构建 BITMAPINFO：宽度描述整幅位图（保证 stride 与
+                            // 缓冲区一致），高度只描述脏区（自上而下由负号表示）
                             let bmi_header = ffi::BITMAPINFOHEADER {
                                 biSize: std::mem::size_of::<ffi::BITMAPINFOHEADER>() as ffi::DWORD,
                                 biWidth: w,
-                                biHeight: -h, // 负值 = 自上而下
+                                biHeight: -(dirty_h as i32),
                                 biPlanes: 1,
                                 biBitCount: 32,
                                 biCompression: ffi::BI_RGB,
@@ -128,6 +134,12 @@ unsafe extern "system" fn wnd_proc(
                                 }],
                             };
 
+                            // 源指针推进到脏区首行（列偏移仍交给 xSrc）
+                            let stride = (w as usize) * RGBA_CHANNELS;
+                            let src = unsafe {
+                                (ctx.bitmap_buffer.as_ptr() as *const u8).add(y0 as usize * stride)
+                            } as *const c_void;
+
                             unsafe {
                                 ffi::SetDIBitsToDevice(
                                     hdc,
@@ -136,10 +148,10 @@ unsafe extern "system" fn wnd_proc(
                                     dirty_w,
                                     dirty_h,
                                     x0,
-                                    y0,
-                                    y0 as ffi::UINT,
+                                    0,
+                                    0,
                                     dirty_h as ffi::UINT,
-                                    ctx.bitmap_buffer.as_ptr() as *const c_void,
+                                    src,
                                     &bmi,
                                     ffi::DIB_RGB_COLORS,
                                 );
