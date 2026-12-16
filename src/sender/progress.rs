@@ -91,13 +91,7 @@ fn fill_rect(
 }
 
 /// 画一个字符串（居中于 `center_x`），返回实际宽度
-fn draw_text(
-    buf: &mut [u8],
-    win_w: usize,
-    band_h: usize,
-    text: &str,
-    center_x: usize,
-) -> usize {
+fn draw_text(buf: &mut [u8], win_w: usize, band_h: usize, text: &str, center_x: usize) -> usize {
     let advance = GLYPH_W * SCALE + GLYPH_GAP;
     let total_w = text.chars().count() * advance;
     let mut x0 = center_x.saturating_sub(total_w / 2);

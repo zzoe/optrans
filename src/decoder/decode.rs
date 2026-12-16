@@ -8,8 +8,8 @@ use crate::common::crc::crc16_xmodem;
 use crate::common::error::{OptransError, OptransResult};
 use crate::common::reed_solomon_utils::rs_encoded_size;
 use crate::common::types::{
-    DecodedFrame, EncodingMode, FinderPattern, FormatInfo, FrameLocation,
-    FrameType, GrayEncodingConfig, MetaPayload,
+    DecodedFrame, EncodingMode, FinderPattern, FormatInfo, FrameLocation, FrameType,
+    GrayEncodingConfig, MetaPayload,
 };
 use crate::decoder::extract;
 use crate::decoder::reed_solomon::RsDecoder;
@@ -28,7 +28,8 @@ pub fn decode_format_info(
     img_height: i32,
     loc: &FrameLocation,
 ) -> OptransResult<FormatInfo> {
-    let raw_bits = extract::extract_format_modules_with_radius(pixels, img_width, img_height, loc, 0);
+    let raw_bits =
+        extract::extract_format_modules_with_radius(pixels, img_width, img_height, loc, 0);
 
     // v0.13: 根据帧宽动态计算重复次数
     let (repetitions, min_bits) = format_info_params(loc.modules_w);
@@ -53,26 +54,33 @@ pub fn decode_format_info(
     match vote_and_check(&raw_bits, repetitions) {
         Ok(info) => Ok(info),
         Err(first_err) => {
-            let is_fake = matches!(&first_err, OptransError::InvalidFormatInfo(m) if m.starts_with("假帧"));
+            let is_fake =
+                matches!(&first_err, OptransError::InvalidFormatInfo(m) if m.starts_with("假帧"));
             if is_fake {
                 return Err(first_err);
             }
             // CRC 失败：降级重试
             for dx in [-1i32, 0, 1] {
                 for dy in [-1i32, 0, 1] {
-                    if dx == 0 && dy == 0 { continue; }
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
                     let adj = shift_loc(loc, dx as f64, dy as f64);
-                    let raw2 = extract::extract_format_modules_with_radius(pixels, img_width, img_height, &adj, 0);
+                    let raw2 = extract::extract_format_modules_with_radius(
+                        pixels, img_width, img_height, &adj, 0,
+                    );
                     if raw2.len() >= min_bits {
                         if let Ok(info) = vote_and_check(&raw2, repetitions) {
                             return Ok(info);
                         }
                         // v0.13: 平移后帧宽不变，但为防御性也尝试不同重复次数
                         let r2 = format_info_params(adj.modules_w).0;
-                        if r2 != repetitions && raw2.len() >= format_info_params(adj.modules_w).1
-                            && let Ok(info) = vote_and_check(&raw2, r2) {
-                                return Ok(info);
-                            }
+                        if r2 != repetitions
+                            && raw2.len() >= format_info_params(adj.modules_w).1
+                            && let Ok(info) = vote_and_check(&raw2, r2)
+                        {
+                            return Ok(info);
+                        }
                     }
                 }
             }
@@ -82,9 +90,10 @@ pub fn decode_format_info(
                     pixels, img_width, img_height, loc, radius,
                 );
                 if raw2.len() >= min_bits
-                    && let Ok(info) = vote_and_check(&raw2, repetitions) {
-                        return Ok(info);
-                    }
+                    && let Ok(info) = vote_and_check(&raw2, repetitions)
+                {
+                    return Ok(info);
+                }
             }
             Err(first_err)
         }
@@ -109,7 +118,8 @@ fn vote_and_check(raw_bits: &[u8], repetitions: usize) -> OptransResult<FormatIn
     if raw_bits.len() < min_required {
         return Err(OptransError::InvalidFormatInfo(format!(
             "格式信息比特不足: 需要 {} bits，实际 {} bits",
-            min_required, raw_bits.len()
+            min_required,
+            raw_bits.len()
         )));
     }
 
@@ -226,7 +236,7 @@ fn calc_gray_module_count(byte_count: usize, levels: u32) -> usize {
 /// 做法：对数据模块的亮度直方图做一维 k-means（初值为等距分布），
 /// 用相邻簇心的中点作判界。纯本地链路下簇心回到 0/85/170/255，
 /// 结果与理想阈值一致，不会退化。
-fn calibrate_thresholds(values: &[u8], levels: u32, fallback: &[u8]) -> Vec<u8> {
+pub(crate) fn calibrate_thresholds(values: &[u8], levels: u32, fallback: &[u8]) -> Vec<u8> {
     let lv = levels as usize;
     if lv < 2 {
         return fallback.to_vec();
@@ -291,7 +301,11 @@ fn calibrate_thresholds(values: &[u8], levels: u32, fallback: &[u8]) -> Vec<u8> 
     centers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
     (0..lv - 1)
-        .map(|i| ((centers[i] + centers[i + 1]) / 2.0).round().clamp(0.0, 255.0) as u8)
+        .map(|i| {
+            ((centers[i] + centers[i + 1]) / 2.0)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        })
         .collect()
 }
 
@@ -392,7 +406,7 @@ fn decode_format_info_fast(
 }
 
 /// 构造替换 modules_w / modules_h 的 FrameLocation
-fn with_geometry(loc: &FrameLocation, modules_w: u32, modules_h: u32) -> FrameLocation {
+pub(crate) fn with_geometry(loc: &FrameLocation, modules_w: u32, modules_h: u32) -> FrameLocation {
     FrameLocation {
         tl: FinderPattern {
             center_x: loc.tl.center_x,
@@ -644,11 +658,7 @@ fn note_decode_failure(err: &OptransError) {
     use std::sync::atomic::Ordering;
     let n = DECODE_FAIL_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || n.is_multiple_of(100) {
-        log::warn!(
-            "载荷解码失败（累计 {} 次，本帧交由 FEC 恢复）: {}",
-            n,
-            err
-        );
+        log::warn!("载荷解码失败（累计 {} 次，本帧交由 FEC 恢复）: {}", n, err);
     }
 }
 
@@ -763,8 +773,7 @@ fn decode_payload_auto(
         }
     }
 
-    let err = first_err
-        .unwrap_or_else(|| OptransError::FrameDecode("载荷解码失败".to_string()));
+    let err = first_err.unwrap_or_else(|| OptransError::FrameDecode("载荷解码失败".to_string()));
     // 失败计数每 100 次一条告警，避免逐级失败把日志刷爆
     note_decode_failure(&err);
     Err(OptransError::FrameDecode(format!(
@@ -819,6 +828,72 @@ pub fn decode_frame(
     })
 }
 
+/// 免 RS 原始载荷解码（0.29 协议）
+///
+/// 0.29 的帧内不再使用 RS(255,217)：可靠性由 RaptorQ 与每 tile 的 CRC 承担，
+/// 因此这里只做「提取模块 → 标定阈值 → 灰度解码 → 去掩码」。
+/// 几何误差的裁决交由调用方的报文 CRC / tile CRC。
+pub fn decode_raw_payload(
+    pixels: &[u8],
+    img_width: i32,
+    img_height: i32,
+    loc: &FrameLocation,
+    payload_bytes: usize,
+    encoding_mode: &EncodingMode,
+) -> OptransResult<Vec<u8>> {
+    if payload_bytes == 0 {
+        return Ok(Vec::new());
+    }
+
+    let levels = match encoding_mode {
+        EncodingMode::Gray(l) => *l,
+        EncodingMode::Binary => 2,
+        EncodingMode::Auto => {
+            return Err(OptransError::FrameDecode(
+                "原始载荷解码需要明确的编码模式（不支持下 0.29 的 Auto）".to_string(),
+            ));
+        }
+    };
+    let bits_per_module = GrayEncodingConfig::new(levels)?.bits_per_module() as usize;
+    let modules_needed = (payload_bytes * 8).div_ceil(bits_per_module);
+
+    let values = extract::extract_data_modules(
+        pixels,
+        img_width,
+        img_height,
+        loc,
+        modules_needed,
+        encoding_mode,
+    );
+    if values.len() < modules_needed {
+        return Err(OptransError::FrameDecode(format!(
+            "数据模块值不足: 需要 {} modules，实际 {} modules",
+            modules_needed,
+            values.len()
+        )));
+    }
+    let relevant = &values[..modules_needed];
+
+    let decoded = match encoding_mode {
+        EncodingMode::Gray(_) => {
+            let config = GrayEncodingConfig::new(levels)?;
+            let thresholds = calibrate_thresholds(relevant, levels, &config.thresholds);
+            extract::decode_gray_n(relevant, levels, &thresholds, payload_bytes)
+        }
+        _ => {
+            let mut data = vec![0u8; payload_bytes];
+            for (i, &v) in relevant.iter().enumerate() {
+                if v == 1 {
+                    data[i / 8] |= 1 << (i % 8);
+                }
+            }
+            data
+        }
+    };
+    // 发送端渲染时对载荷做了掩码，解码后反向应用（XOR 自反）
+    Ok(crate::common::mask::apply_mask(&decoded))
+}
+
 /// 平移三个 finder 中心（整体平移采样原点）
 fn shift_finders(loc: &FrameLocation, dx: f64, dy: f64) -> FrameLocation {
     let mut shifted = loc.clone();
@@ -864,8 +939,7 @@ pub fn decode_meta_origin_sweep(
                 continue;
             }
             let cand = shift_finders(loc, fx * ms, fy * ms);
-            let Ok(payload) =
-                decode_payload_at(pixels, img_width, img_height, &cand, info, &mode)
+            let Ok(payload) = decode_payload_at(pixels, img_width, img_height, &cand, info, &mode)
             else {
                 continue;
             };
@@ -1162,8 +1236,8 @@ mod tests {
         payload.extend_from_slice(&10u32.to_le_bytes());
         // FEC 字段
         payload.extend_from_slice(&128u16.to_le_bytes()); // fec_k
-        payload.extend_from_slice(&64u16.to_le_bytes());  // fec_m
-        payload.extend_from_slice(&1u32.to_le_bytes());   // fec_groups
+        payload.extend_from_slice(&64u16.to_le_bytes()); // fec_m
+        payload.extend_from_slice(&1u32.to_le_bytes()); // fec_groups
         payload.extend_from_slice(&32768u32.to_le_bytes()); // fec_shard_size
 
         let meta = parse_meta_payload(&payload).unwrap();
@@ -1195,6 +1269,56 @@ mod tests {
     }
 
     #[test]
+    fn test_decode_raw_payload_roundtrip_gray8() {
+        use crate::encoder::frame::Frame;
+        use crate::encoder::render::render_frame_default;
+
+        let n_w = 120u32;
+        let n_h = 80u32;
+        let mp = 4u32;
+        let payload: Vec<u8> = (0..300u32).map(|i| (i * 37 + 11) as u8).collect();
+        let frame = Frame {
+            format_info: FormatInfo::new_data(0, 0, 1, payload.len() as u32, 1),
+            encoded_payload: payload.clone(),
+        };
+        let gray = GrayEncodingConfig::new(8).unwrap();
+        let pixels = render_frame_default(&frame, mp, n_w, n_h, &gray, false);
+
+        let loc = FrameLocation {
+            tl: FinderPattern {
+                center_x: 3.5 * mp as f64,
+                center_y: 3.5 * mp as f64,
+                module_size: mp as f64,
+            },
+            tr: FinderPattern {
+                center_x: (n_w as f64 - 3.5) * mp as f64,
+                center_y: 3.5 * mp as f64,
+                module_size: mp as f64,
+            },
+            bl: FinderPattern {
+                center_x: 3.5 * mp as f64,
+                center_y: (n_h as f64 - 3.5) * mp as f64,
+                module_size: mp as f64,
+            },
+            modules_per_side: n_w.max(n_h),
+            modules_w: n_w,
+            modules_h: n_h,
+            module_pixels: mp,
+        };
+
+        let decoded = decode_raw_payload(
+            &pixels,
+            (n_w * mp) as i32,
+            (n_h * mp) as i32,
+            &loc,
+            payload.len(),
+            &EncodingMode::Gray(8),
+        )
+        .unwrap();
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
     fn test_detect_encoding_mode() {
         let binary_info = FormatInfo {
             encoding_mode_bit: 0,
@@ -1206,7 +1330,10 @@ mod tests {
             encoding_mode_bit: 1,
             ..FormatInfo::new_eot(0)
         };
-        assert!(matches!(detect_encoding_mode(&gray_info), EncodingMode::Gray(_)));
+        assert!(matches!(
+            detect_encoding_mode(&gray_info),
+            EncodingMode::Gray(_)
+        ));
     }
 
     #[test]

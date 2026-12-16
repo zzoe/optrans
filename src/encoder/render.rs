@@ -72,61 +72,75 @@ pub fn render_frame(
 
     for module_row in 0..n_h {
         for module_col in 0..n_w {
-            let module_gray: u8 = if is_finder_module(module_col as u32, module_row as u32, n_w_u32, n_h_u32)
-            {
-                // Finder Pattern 模块（始终二值：黑/白）
-                let fp_row = if module_row < 7 {
-                    module_row
-                } else if module_row >= n_h - 7 {
-                    module_row - (n_h - 7)
-                } else {
-                    continue;
-                };
-                let fp_col = if module_col < 7 {
-                    module_col
-                } else if module_col >= n_w - 7 {
-                    module_col - (n_w - 7)
-                } else {
-                    continue;
-                };
-                if finder[fp_row][fp_col] == 1 {
-                    0u8
-                } else {
-                    255u8
-                }
-            } else if is_format_module(module_col as u32, module_row as u32, n_w_u32, n_h_u32) {
-                // 格式信息区模块（始终二值：黑/白）
-                let format_idx = format_module_index(module_col, module_row, n_w, n_h);
-                if format_idx < format_bits.len() {
-                    // 与数据模块约定一致：bit 1 → 白(255)，bit 0 → 黑(0)
-                    if format_bits[format_idx] == 1 {
-                        255u8
+            let module_gray: u8 =
+                if is_finder_module(module_col as u32, module_row as u32, n_w_u32, n_h_u32) {
+                    // Finder Pattern 模块（始终二值：黑/白）
+                    let fp_row = if module_row < 7 {
+                        module_row
+                    } else if module_row >= n_h - 7 {
+                        module_row - (n_h - 7)
                     } else {
+                        continue;
+                    };
+                    let fp_col = if module_col < 7 {
+                        module_col
+                    } else if module_col >= n_w - 7 {
+                        module_col - (n_w - 7)
+                    } else {
+                        continue;
+                    };
+                    if finder[fp_row][fp_col] == 1 {
                         0u8
+                    } else {
+                        255u8
+                    }
+                } else if is_format_module(module_col as u32, module_row as u32, n_w_u32, n_h_u32) {
+                    // 格式信息区模块（始终二值：黑/白）
+                    let format_idx = format_module_index(module_col, module_row, n_w, n_h);
+                    if format_idx < format_bits.len() {
+                        // 与数据模块约定一致：bit 1 → 白(255)，bit 0 → 黑(0)
+                        if format_bits[format_idx] == 1 {
+                            255u8
+                        } else {
+                            0u8
+                        }
+                    } else {
+                        255u8
                     }
                 } else {
-                    255u8
-                }
-            } else {
-                // 数据矩阵模块
-                if data_module_idx < data_gray_values.len() {
-                    let val = data_gray_values[data_module_idx];
-                    data_module_idx += 1;
-                    val
-                } else {
-                    // 数据不足，填充白色
-                    255u8
-                }
-            };
+                    // 数据矩阵模块
+                    if data_module_idx < data_gray_values.len() {
+                        let val = data_gray_values[data_module_idx];
+                        data_module_idx += 1;
+                        val
+                    } else {
+                        // 数据不足，填充白色
+                        255u8
+                    }
+                };
 
             // 填充该模块对应的像素块
-            fill_module_pixels_gray(&mut pixels, img_width, module_col, module_row, mp, module_gray);
+            fill_module_pixels_gray(
+                &mut pixels,
+                img_width,
+                module_col,
+                module_row,
+                mp,
+                module_gray,
+            );
         }
     }
 
     // 心跳注入
     if enable_heartbeat {
-        inject_heartbeat(&mut pixels, img_width, n_w, n_h, mp, frame.format_info.frame_sequence);
+        inject_heartbeat(
+            &mut pixels,
+            img_width,
+            n_w,
+            n_h,
+            mp,
+            frame.format_info.frame_sequence,
+        );
     }
 
     pixels
@@ -294,8 +308,8 @@ fn encode_gray_direct(data: &[u8], bits_per_module: u32, gray_table: &[u8]) -> (
         }
         let remaining_bits = bits_per_module as i32 - (8 - bit_pos as i32);
         if remaining_bits > 0 && byte_idx + 1 < data.len() {
-            digit |= ((data[byte_idx + 1] as u32) & ((1u32 << remaining_bits) - 1))
-                << (8 - bit_pos);
+            digit |=
+                ((data[byte_idx + 1] as u32) & ((1u32 << remaining_bits) - 1)) << (8 - bit_pos);
         }
 
         gray_values.push(gray_table[(digit & mask) as usize]);
@@ -415,9 +429,7 @@ mod tests {
         let mut packed = vec![0u8; 13];
         pack_format_info(&info, &mut packed);
 
-        let val: u128 = (0..13).fold(0u128, |acc, i| {
-            acc | ((packed[i] as u128) << (i * 8))
-        });
+        let val: u128 = (0..13).fold(0u128, |acc, i| acc | ((packed[i] as u128) << (i * 8)));
 
         assert_eq!((val & 0x3) as u8, FrameType::Data as u8);
         assert_eq!(((val >> 2) & 0xFFFF) as u16, 42);
@@ -445,7 +457,8 @@ mod tests {
         let config = GrayEncodingConfig::new(4).unwrap();
         let data: Vec<u8> = vec![0xE4, 0x00, 0xFF]; // 0xE4 = 11 10 01 00
         let (gray_values, original_len) = encode_gray_n(&data, &config);
-        let decoded = decode_gray_direct_internal(&gray_values, 2, &config.thresholds, original_len);
+        let decoded =
+            decode_gray_direct_internal(&gray_values, 2, &config.thresholds, original_len);
         assert_eq!(decoded, data);
     }
 
@@ -454,7 +467,8 @@ mod tests {
         let config = GrayEncodingConfig::new(8).unwrap();
         let data: Vec<u8> = vec![0b111_110_10, 0b1_101_100_0];
         let (gray_values, original_len) = encode_gray_n(&data, &config);
-        let decoded = decode_gray_direct_internal(&gray_values, 3, &config.thresholds, original_len);
+        let decoded =
+            decode_gray_direct_internal(&gray_values, 3, &config.thresholds, original_len);
         assert_eq!(decoded, data);
     }
 
@@ -463,7 +477,8 @@ mod tests {
         let config = GrayEncodingConfig::new(16).unwrap();
         let data: Vec<u8> = vec![0xAB, 0x12, 0xFF];
         let (gray_values, original_len) = encode_gray_n(&data, &config);
-        let decoded = decode_gray_direct_internal(&gray_values, 4, &config.thresholds, original_len);
+        let decoded =
+            decode_gray_direct_internal(&gray_values, 4, &config.thresholds, original_len);
         assert_eq!(decoded, data);
     }
 
@@ -492,7 +507,11 @@ mod tests {
                 3 => 127,
                 _ => 128,
             };
-            assert_eq!(p[idx], expected, "seq={}: expected {}, got {}", seq, expected, p[idx]);
+            assert_eq!(
+                p[idx], expected,
+                "seq={}: expected {}, got {}",
+                seq, expected, p[idx]
+            );
         }
     }
 
@@ -524,14 +543,19 @@ mod tests {
         let n_h = 200u32;
 
         // 生成 test payload
-        let payload: Vec<u8> = (0..200u32).map(|i| (i.wrapping_mul(37).wrapping_add(13) % 256) as u8).collect();
+        let payload: Vec<u8> = (0..200u32)
+            .map(|i| (i.wrapping_mul(37).wrapping_add(13) % 256) as u8)
+            .collect();
 
         // RS 编码
         let encoder = crate::encoder::reed_solomon::RsEncoder::new();
         let rs_encoded = encoder.encode(&payload).unwrap();
 
         let info = FormatInfo::new_data(0, 0, 1, rs_encoded.len() as u32, 1);
-        let frame = Frame { format_info: info, encoded_payload: rs_encoded.clone() };
+        let frame = Frame {
+            format_info: info,
+            encoded_payload: rs_encoded.clone(),
+        };
 
         // 渲染到像素缓冲区
         let pixels = render_frame_default(&frame, mp, n_w, n_h, &gray_config, false);
@@ -547,13 +571,23 @@ mod tests {
         'outer: for row in 0..n_h_usize {
             for col in 0..n_w_usize {
                 // 跳过 finder pattern
-                if col < 7 && row < 7 { continue; }
-                if col >= n_w_usize - 7 && row < 7 { continue; }
-                if col < 7 && row >= n_h_usize - 7 { continue; }
+                if col < 7 && row < 7 {
+                    continue;
+                }
+                if col >= n_w_usize - 7 && row < 7 {
+                    continue;
+                }
+                if col < 7 && row >= n_h_usize - 7 {
+                    continue;
+                }
                 // 跳过格式信息区（v0.24: 位于帧底部）
-                if row >= n_h_usize - 2 && col >= 7 && col < n_w_usize - 7 { continue; }
+                if row >= n_h_usize - 2 && col >= 7 && col < n_w_usize - 7 {
+                    continue;
+                }
                 // 已取够
-                if sampled.len() >= expected_count { break 'outer; }
+                if sampled.len() >= expected_count {
+                    break 'outer;
+                }
 
                 // 模块中心像素坐标
                 let cx = col * mp_usize + mp_usize / 2;
@@ -568,17 +602,26 @@ mod tests {
             }
         }
 
-        assert!(sampled.len() >= expected_count,
-            "采样不足: 需要 {} 模块, 实际 {} 个", expected_count, sampled.len());
+        assert!(
+            sampled.len() >= expected_count,
+            "采样不足: 需要 {} 模块, 实际 {} 个",
+            expected_count,
+            sampled.len()
+        );
 
         // 灰度解码 → 去掩码 → RS 解码
-        let decoded = extract::decode_gray_n(&sampled, 4, &gray_config.thresholds, rs_encoded.len());
+        let decoded =
+            extract::decode_gray_n(&sampled, 4, &gray_config.thresholds, rs_encoded.len());
         let unmasked = mask::apply_mask(&decoded);
-        let final_data = crate::decoder::reed_solomon::rs_decode_data(&unmasked)
-            .expect("RS 解码失败");
+        let final_data =
+            crate::decoder::reed_solomon::rs_decode_data(&unmasked).expect("RS 解码失败");
 
-        assert_eq!(final_data, payload,
-            "4级灰度往返测试失败！{} bytes", payload.len());
+        assert_eq!(
+            final_data,
+            payload,
+            "4级灰度往返测试失败！{} bytes",
+            payload.len()
+        );
     }
 
     #[test]
@@ -619,11 +662,9 @@ mod tests {
             if byte_idx < bytes.len() {
                 bytes[byte_idx] |= (digit as u8) << bit_pos;
             }
-            let remaining =
-                bits_per_module as i32 - (8 - bit_pos as i32);
+            let remaining = bits_per_module as i32 - (8 - bit_pos as i32);
             if remaining > 0 && byte_idx + 1 < bytes.len() {
-                bytes[byte_idx + 1] |=
-                    (digit as u8 & (mask as u8)) >> (8 - bit_pos);
+                bytes[byte_idx + 1] |= (digit as u8 & (mask as u8)) >> (8 - bit_pos);
             }
         }
 

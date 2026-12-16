@@ -27,12 +27,18 @@ const CAPTUREBLT: u32 = 0x40000000;
 /// BitBlt 直接写入 32bpp 像素缓冲区，跳过 DDB↔DIB 格式转换。
 fn do_capture(
     src_dc: ffi::HDC,
-    x: i32, y: i32, w: i32, h: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
     rop: u32,
 ) -> OptransResult<(Vec<u8>, i32, i32)> {
     let mem_dc = unsafe { ffi::CreateCompatibleDC(src_dc) };
     if mem_dc == ffi::NULL as ffi::HDC {
-        return Err(OptransError::Win32(format!("CreateCompatibleDC 失败: {}", last_error())));
+        return Err(OptransError::Win32(format!(
+            "CreateCompatibleDC 失败: {}",
+            last_error()
+        )));
     }
 
     let bmi_header = ffi::BITMAPINFOHEADER {
@@ -44,7 +50,15 @@ fn do_capture(
         biCompression: ffi::BI_RGB,
         ..unsafe { std::mem::zeroed() }
     };
-    let bmi = ffi::BITMAPINFO { bmiHeader: bmi_header, bmiColors: [ffi::RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }] };
+    let bmi = ffi::BITMAPINFO {
+        bmiHeader: bmi_header,
+        bmiColors: [ffi::RGBQUAD {
+            rgbBlue: 0,
+            rgbGreen: 0,
+            rgbRed: 0,
+            rgbReserved: 0,
+        }],
+    };
     let mut ppv_bits: *mut std::ffi::c_void = std::ptr::null_mut();
     let dib = unsafe {
         ffi::CreateDIBSection(
@@ -58,7 +72,10 @@ fn do_capture(
     };
     if dib == ffi::NULL as ffi::HBITMAP || ppv_bits.is_null() {
         unsafe { ffi::DeleteDC(mem_dc) };
-        return Err(OptransError::Win32(format!("CreateDIBSection 失败: {}", last_error())));
+        return Err(OptransError::Win32(format!(
+            "CreateDIBSection 失败: {}",
+            last_error()
+        )));
     }
 
     let old_bitmap = unsafe { ffi::SelectObject(mem_dc, dib as ffi::HGDIOBJ) };
@@ -69,7 +86,10 @@ fn do_capture(
             ffi::DeleteObject(dib as ffi::HGDIOBJ);
             ffi::DeleteDC(mem_dc);
         }
-        return Err(OptransError::Win32(format!("BitBlt 失败: {}", last_error())));
+        return Err(OptransError::Win32(format!(
+            "BitBlt 失败: {}",
+            last_error()
+        )));
     }
     unsafe { ffi::GdiFlush() };
 
@@ -90,8 +110,11 @@ fn do_capture(
 fn is_all_white(pixels: &[u8]) -> bool {
     for chunk in pixels.chunks(400) {
         if chunk.len() >= 3 {
-            let lum = (chunk[0] as u32 * 299 + chunk[1] as u32 * 587 + chunk[2] as u32 * 114) / 1000;
-            if lum < 250 { return false; }
+            let lum =
+                (chunk[0] as u32 * 299 + chunk[1] as u32 * 587 + chunk[2] as u32 * 114) / 1000;
+            if lum < 250 {
+                return false;
+            }
         }
     }
     true
@@ -156,7 +179,9 @@ pub fn capture_full_screen() -> OptransResult<(Vec<u8>, i32, i32)> {
     let screen_h = unsafe { ffi::GetSystemMetrics(ffi::SM_CYSCREEN) };
     if screen_w <= 0 || screen_h <= 0 {
         return Err(OptransError::Win32(format!(
-            "GetSystemMetrics 返回无效屏幕尺寸: {}×{}", screen_w, screen_h)));
+            "GetSystemMetrics 返回无效屏幕尺寸: {}×{}",
+            screen_w, screen_h
+        )));
     }
     let (pixels, w, h, _method) = capture_screen(0, 0, screen_w, screen_h)?;
     Ok((pixels, w, h))
@@ -183,7 +208,9 @@ pub fn capture_virtual_desktop() -> OptransResult<(Vec<u8>, i32, i32)> {
     let h = unsafe { ffi::GetSystemMetrics(ffi::SM_CYVIRTUALSCREEN) };
     if w <= 0 || h <= 0 {
         return Err(OptransError::Win32(format!(
-            "GetSystemMetrics 返回无效虚拟桌面尺寸: {}×{}", w, h)));
+            "GetSystemMetrics 返回无效虚拟桌面尺寸: {}×{}",
+            w, h
+        )));
     }
     let (pixels, pw, ph, _method) = capture_screen(x, y, w, h)?;
     Ok((pixels, pw, ph))

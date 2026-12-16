@@ -19,10 +19,10 @@ use log::{debug, info, warn};
 use crate::common::error::{OptransError, OptransResult};
 use crate::common::types::{DecodedFrame, EncodingMode, FrameLocation, FrameType, IngestResult};
 use crate::decoder::decode::{
-    decode_format_info, decode_format_info_with_geometry, decode_frame, decode_meta_origin_sweep,
-    refine_frame_geometry, MIN_REFINE_PAYLOAD,
+    MIN_REFINE_PAYLOAD, decode_format_info, decode_format_info_with_geometry, decode_frame,
+    decode_meta_origin_sweep, refine_frame_geometry,
 };
-use crate::decoder::locate::{locate_frame_all_with_stats, LocateDiagnostics};
+use crate::decoder::locate::{LocateDiagnostics, locate_frame_all_with_stats};
 use crate::platform::{self, capture_full_screen, capture_region, capture_virtual_desktop};
 use crate::receiver::collect::FrameCollector;
 use crate::receiver::reassemble::FileAssembler;
@@ -52,7 +52,8 @@ pub struct LinkQuality {
 }
 
 impl LinkQuality {
-    fn record(&self, seq: u16, prev: Option<u16>) {        match prev {
+    fn record(&self, seq: u16, prev: Option<u16>) {
+        match prev {
             Some(last) => {
                 let delta = seq.wrapping_sub(last);
                 // delta==0 重复帧不计；大跳变视为回绕/重置，只记 1 帧
@@ -61,8 +62,7 @@ impl LinkQuality {
                 }
                 if delta < 1000 {
                     self.seen.fetch_add(1, Ordering::Relaxed);
-                    self.missed
-                        .fetch_add(delta as u64 - 1, Ordering::Relaxed);
+                    self.missed.fetch_add(delta as u64 - 1, Ordering::Relaxed);
                 } else {
                     self.seen.fetch_add(1, Ordering::Relaxed);
                 }
@@ -167,8 +167,11 @@ fn run_aggregator(
     let mut collector = FrameCollector::new();
 
     // 带外反馈：构造 reporter（session_id 在第一份 REPORT 时从 meta 派生）
-    let mut reporter_opt: Option<crate::receiver::reporter::FeedbackReporter<dyn crate::platform::feedback_channel::FeedbackChannel + Send>> =
-        None;
+    let mut reporter_opt: Option<
+        crate::receiver::reporter::FeedbackReporter<
+            dyn crate::platform::feedback_channel::FeedbackChannel + Send,
+        >,
+    > = None;
     let fb_config = feedback.clone();
     // 帧驱动周期：每 N 个新帧上报一次
     let mut frames_since_report: usize = 0;
@@ -203,8 +206,11 @@ fn run_aggregator(
                         if meta.fec_enabled() {
                             info!(
                                 "✅ 检测到发送端！文件: {} ({} bytes, {} 块, FEC k={} m={})",
-                                meta.file_name, meta.file_size, meta.total_blocks,
-                                meta.fec_k, meta.fec_m
+                                meta.file_name,
+                                meta.file_size,
+                                meta.total_blocks,
+                                meta.fec_k,
+                                meta.fec_m
                             );
                         } else {
                             info!(
@@ -216,7 +222,8 @@ fn run_aggregator(
                         if let (Some(cfg), Some(sid)) = (&fb_config, collector.session_id()) {
                             let ch: Box<dyn crate::platform::feedback_channel::FeedbackChannel + Send> =
                                 Box::new(crate::platform::feedback_channel::ClipboardChannel::default_for_platform());
-                            reporter_opt = Some(crate::receiver::reporter::FeedbackReporter::new(ch, sid));
+                            reporter_opt =
+                                Some(crate::receiver::reporter::FeedbackReporter::new(ch, sid));
                             let _ = cfg;
                             info!("反馈通道就绪，session_id=0x{:08X}", sid);
                             // 立即回报一次：发送端把本会话首份 REPORT 当作「已锁定」信号，
@@ -240,8 +247,14 @@ fn run_aggregator(
                         let received = collector.blocks_received();
                         debug!(
                             "数据块 #{}, 进度: {}/{} ({:.0}%)",
-                            idx, received, total,
-                            if total > 0 { received as f64 / total as f64 * 100.0 } else { 0.0 }
+                            idx,
+                            received,
+                            total,
+                            if total > 0 {
+                                received as f64 / total as f64 * 100.0
+                            } else {
+                                0.0
+                            }
                         );
                         frames_since_report += 1;
                     }
@@ -269,7 +282,12 @@ fn run_aggregator(
                             }
                         }
                         return wait_and_finalize(
-                            rx, collector, output_path, reporter_opt.as_mut(), cfg, quality,
+                            rx,
+                            collector,
+                            output_path,
+                            reporter_opt.as_mut(),
+                            cfg,
+                            quality,
                         );
                     }
                     // Duplicate：该块/分片早已摄入（重复截取或重传帧），幂等跳过
@@ -296,10 +314,17 @@ fn run_aggregator(
                             let (ok, tot) = quality.window();
                             match r.report(&collector, ok, tot) {
                                 Ok(()) => {
-                                    let q = if tot == 0 { 100 } else { (ok as u32 * 100 / tot as u32) as u8 };
+                                    let q = if tot == 0 {
+                                        100
+                                    } else {
+                                        (ok as u32 * 100 / tot as u32) as u8
+                                    };
                                     debug!(
                                         "REPORT 已发: 窗口 {}/{}, 质量 {}%, 缺 {} 块",
-                                        ok, tot, q, collector.missing_block_count()
+                                        ok,
+                                        tot,
+                                        q,
+                                        collector.missing_block_count()
                                     );
                                 }
                                 Err(e) => warn!("写入反馈 REPORT 失败: {}", e),
@@ -331,7 +356,11 @@ fn wait_and_finalize(
     rx: mpsc::Receiver<DecodedFrame>,
     mut collector: FrameCollector,
     output_path: Option<std::path::PathBuf>,
-    mut reporter: Option<&mut crate::receiver::reporter::FeedbackReporter<dyn crate::platform::feedback_channel::FeedbackChannel + Send>>,
+    mut reporter: Option<
+        &mut crate::receiver::reporter::FeedbackReporter<
+            dyn crate::platform::feedback_channel::FeedbackChannel + Send,
+        >,
+    >,
     cfg: &crate::platform::feedback_channel::FeedbackConfig,
     quality: Arc<LinkQuality>,
 ) -> OptransResult<()> {
@@ -543,7 +572,16 @@ fn flush_and_write(
 ///
 /// 失败时返回诊断消息（截屏/候选/验证/三角组阶段计数），由调用方节流输出，
 /// 便于区分权限缺失、缩放失真、假候选挤出等不同失败原因。
-fn scan_frame() -> Result<(Vec<u8>, i32, i32, Vec<(FrameLocation, LocateDiagnostics)>, bool), String> {
+fn scan_frame() -> Result<
+    (
+        Vec<u8>,
+        i32,
+        i32,
+        Vec<(FrameLocation, LocateDiagnostics)>,
+        bool,
+    ),
+    String,
+> {
     let (pixels, w, h) = capture_full_screen().map_err(|e| format!("截屏失败: {}", e))?;
     let (cands, stats) = locate_frame_all_with_stats(&pixels, w, h);
     if !cands.is_empty() {
@@ -559,8 +597,13 @@ fn scan_frame() -> Result<(Vec<u8>, i32, i32, Vec<(FrameLocation, LocateDiagnost
     }
     Err(format!(
         "定位失败: 三角组=0（水平候选={}, 垂直验证通过={}, ms={:.1}~{:.1}, 聚类簇数={}, 画面={}x{}）",
-        stats.candidates_found, stats.candidates_verified,
-        stats.ms_min, stats.ms_max, stats.ms_clusters, w, h
+        stats.candidates_found,
+        stats.candidates_verified,
+        stats.ms_min,
+        stats.ms_max,
+        stats.ms_clusters,
+        w,
+        h
     ))
 }
 
@@ -630,7 +673,11 @@ fn maybe_dump_screen(pixels: &[u8], w: i32, h: i32, want: bool) {
 }
 
 /// 长时间未检测到发送端信号时输出诊断提示（节流：每 10 秒一次）
-fn warn_no_signal(start: std::time::Instant, last_warn: &mut Option<std::time::Instant>, diag: &str) {
+fn warn_no_signal(
+    start: std::time::Instant,
+    last_warn: &mut Option<std::time::Instant>,
+    diag: &str,
+) {
     let elapsed = start.elapsed();
     if elapsed.as_secs() < 10 {
         return;
@@ -667,7 +714,9 @@ fn frame_capture_region(
         return None;
     }
     let half = 13.5 * ms;
-    let x0 = (loc.tl.center_x.min(loc.bl.center_x) - half).floor().max(0.0) as i32;
+    let x0 = (loc.tl.center_x.min(loc.bl.center_x) - half)
+        .floor()
+        .max(0.0) as i32;
     let y0 = (loc.tl.center_y - half).floor().max(0.0) as i32;
     let x1 = (loc.tr.center_x + half).ceil().min(img_w as f64) as i32;
     let y1 = (loc.bl.center_y + half).ceil().min(img_h as f64) as i32;
@@ -829,9 +878,8 @@ fn run_capture_loop(
         // 有候选但解码失败：输出各阶段计数+候选详情（节流），不再静默重试。
         // 导出时机：屏上出现整屏帧形状、见到合理载荷长度，或等待 25s 兜底。
         let corner_frame = frame_shaped_candidate(&candidates, img_w, img_h);
-        let want_dump = saw_plausible_meta
-            || corner_frame.is_some()
-            || scan_start.elapsed().as_secs() >= 25;
+        let want_dump =
+            saw_plausible_meta || corner_frame.is_some() || scan_start.elapsed().as_secs() >= 25;
         maybe_dump_screen(&pixels_arc, img_w, img_h, want_dump);
         let mut diag = format!(
             "Meta 解码失败: 三角候选={}{}, 格式CRC通过={}, 其中Meta={}, 载荷校验失败={}, 原点微扫失败={}",
@@ -1170,7 +1218,12 @@ fn run_capture_loop(
                 {
                     geometry_refined = true;
                     if let Some(refined) = refine_frame_geometry(
-                        &pixels, img_w, img_h, &loc_img, &info, &EncodingMode::Auto,
+                        &pixels,
+                        img_w,
+                        img_h,
+                        &loc_img,
+                        &info,
+                        &EncodingMode::Auto,
                     ) {
                         if refined.modules_h != loc.modules_h {
                             info!(

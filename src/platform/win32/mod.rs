@@ -6,9 +6,9 @@
 //! - **capture**: GDI BitBlt 屏幕截取（RDP 三级回退）
 //! - **window**: 无边框全屏发送窗口（GDI 位图渲染）
 
+pub mod capture;
+pub mod clipboard;
 pub mod ffi;
 pub mod helpers;
-pub mod capture;
-pub mod window;
-pub mod clipboard;
 pub mod time;
+pub mod window;

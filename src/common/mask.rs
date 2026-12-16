@@ -70,8 +70,15 @@ mod tests {
         // 全 0 数据掩码后应分散为不同值，避免大片同色
         let data = vec![0x00; 32];
         let masked = apply_mask(&data);
-        let unique_count = masked.iter().collect::<std::collections::HashSet<_>>().len();
+        let unique_count = masked
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len();
         // 32 个字节应至少有 10 个不同值（伪随机性）
-        assert!(unique_count >= 10, "掩码分散性不足: 仅 {} 个不同值", unique_count);
+        assert!(
+            unique_count >= 10,
+            "掩码分散性不足: 仅 {} 个不同值",
+            unique_count
+        );
     }
 }

@@ -12,3 +12,6 @@ pub mod reporter;
 
 /// 接收端流水线引擎（capture → decode → aggregate → file）
 pub mod engine;
+
+/// 0.29 接收端（剪贴板反馈 + RaptorQ + 分卷续传）
+pub mod run29;

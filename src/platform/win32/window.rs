@@ -49,6 +49,9 @@ struct WindowContext {
     modules_h: u32,
     /// 顶部 UI 带（进度条）高度像素。帧图案从 `frame_margin + ui_band` 行开始。
     ui_band: u32,
+    /// 上一帧实际图案尺寸（像素）。0.29 允许切换 module_pixels，
+    /// 尺寸变化时需要先清空帧区，避免上一模式的残留。
+    last_frame_px: (usize, usize),
 }
 
 /// 从窗口 USERDATA 取回上下文指针。
@@ -228,7 +231,12 @@ impl SenderWindow {
     }
 
     /// 创建指定模块尺寸的居中窗口（动态帧尺寸）
-    pub fn create_sized(module_pixels: u32, modules_w: u32, modules_h: u32, frame_margin: u32) -> OptransResult<Self> {
+    pub fn create_sized(
+        module_pixels: u32,
+        modules_w: u32,
+        modules_h: u32,
+        frame_margin: u32,
+    ) -> OptransResult<Self> {
         if modules_w == 0 || modules_h == 0 {
             return Err(OptransError::WindowCreation(format!(
                 "模块尺寸为 0: modules={}x{} (module_pixels={})",
@@ -341,12 +349,17 @@ impl SenderWindow {
             modules_w,
             modules_h,
             ui_band,
+            last_frame_px: (0, 0),
         }));
         unsafe {
             ffi::SetWindowLongPtrW(hwnd, USERDATA_OFFSET, ctx as isize);
         }
 
-        let mut window = SenderWindow { hwnd, ctx, first_paint: true };
+        let mut window = SenderWindow {
+            hwnd,
+            ctx,
+            first_paint: true,
+        };
 
         // 渲染醒目的初始帧：全黑底色 + 白色窗口边缘边框
         window.render_initial_frame();
@@ -360,9 +373,14 @@ impl SenderWindow {
         // 通知用户窗口位置和帧尺寸
         info!(
             "全屏窗口已显示 (0,0) {}×{}，帧图案 {}×{}（{}px边距），modules=({}w×{}h), module_pixels={}",
-            window_w, window_h, adjusted_w, adjusted_h,
+            window_w,
+            window_h,
+            adjusted_w,
+            adjusted_h,
             frame_margin,
-            modules_w, modules_h, module_pixels
+            modules_w,
+            modules_h,
+            module_pixels
         );
 
         Ok(window)
@@ -390,10 +408,23 @@ impl SenderWindow {
     /// `pixels` 是 adjusted_w × adjusted_h 的 RGBA 像素数据。
     pub fn update_bitmap(&mut self, pixels: &[u8]) {
         // SAFETY: ctx 由 create_sized 分配且有效，未销毁前不释放
+        let ctx = unsafe { &*self.ctx };
+        let frame_w = ctx.modules_w * ctx.module_pixels;
+        let frame_h = ctx.modules_h * ctx.module_pixels;
+        self.update_frame(pixels, frame_w, frame_h);
+    }
+
+    /// 按显式图案尺寸更新（0.29 参数切换用）
+    ///
+    /// 窗口创建时按引导参数（4px）确定帧区大小；数据阶段可能切到 2/3px，
+    /// 图案像素尺寸随之变化。尺寸变化时先清空帧区，避免上一模式残留污染
+    /// finder 扫描。
+    pub fn update_frame(&mut self, pixels: &[u8], frame_w: u32, frame_h: u32) {
+        // SAFETY: ctx 由 create_sized 分配且有效，未销毁前不释放
         let ctx = unsafe { &mut *self.ctx };
         let window_w = ctx.width as usize;
-        let frame_w = (ctx.modules_w * ctx.module_pixels) as usize;
-        let frame_h = (ctx.modules_h * ctx.module_pixels) as usize;
+        let area_w = (ctx.modules_w * ctx.module_pixels) as usize;
+        let area_h = (ctx.modules_h * ctx.module_pixels) as usize;
         let margin = ctx.frame_margin as usize;
         let frame_top = margin + ctx.ui_band as usize;
 
@@ -403,15 +434,24 @@ impl SenderWindow {
             ctx.bitmap_buffer.fill(0);
         }
 
-        // 将帧像素逐行写入 bitmap_buffer，起始偏移 (margin, margin + ui_band)
-        let expected_len = frame_w * frame_h * RGBA_CHANNELS;
-        let copy_len = pixels.len().min(expected_len);
-
-        let src_stride = frame_w * RGBA_CHANNELS;
+        let fw = (frame_w as usize).min(area_w);
+        let fh = (frame_h as usize).min(area_h);
+        let src_stride = fw * RGBA_CHANNELS;
         let dst_stride = window_w * RGBA_CHANNELS;
         let dst_base = frame_top * dst_stride + margin * RGBA_CHANNELS;
 
-        let rows = copy_len.div_ceil(src_stride);
+        // 尺寸变化：清空整块帧区（只发生在阶段切换时）
+        if (fw, fh) != ctx.last_frame_px {
+            for row in 0..area_h {
+                let start = dst_base + row * dst_stride;
+                ctx.bitmap_buffer[start..start + area_w * RGBA_CHANNELS].fill(0);
+            }
+            ctx.last_frame_px = (fw, fh);
+        }
+
+        let expected_len = fw * fh * RGBA_CHANNELS;
+        let copy_len = pixels.len().min(expected_len);
+        let rows = copy_len.div_ceil(src_stride.max(1));
         for row in 0..rows {
             let row_start = row * src_stride;
             let row_end = (row_start + src_stride).min(copy_len);
@@ -445,12 +485,7 @@ impl SenderWindow {
         }
         let band_len = win_w * band_h * RGBA_CHANNELS;
         if ctx.bitmap_buffer.len() >= band_len {
-            crate::sender::progress::draw(
-                &mut ctx.bitmap_buffer[..band_len],
-                win_w,
-                band_h,
-                view,
-            );
+            crate::sender::progress::draw(&mut ctx.bitmap_buffer[..band_len], win_w, band_h, view);
         }
         let band_rect = ffi::RECT {
             left: 0,
@@ -541,9 +576,8 @@ impl SenderWindow {
     pub fn process_messages(&self) -> bool {
         let mut msg: ffi::MSG = unsafe { std::mem::zeroed() };
 
-        while unsafe {
-            ffi::PeekMessageW(&mut msg, ffi::NULL as ffi::HWND, 0, 0, ffi::PM_REMOVE)
-        } != 0
+        while unsafe { ffi::PeekMessageW(&mut msg, ffi::NULL as ffi::HWND, 0, 0, ffi::PM_REMOVE) }
+            != 0
         {
             if msg.message == ffi::WM_QUIT {
                 return false;
@@ -587,13 +621,7 @@ impl SenderWindow {
             let remaining = (deadline - now).as_millis().max(1) as u32;
             // 立即返回也有意义：醒来后回到循环顶部处理消息并重算剩余时间
             let _ = unsafe {
-                ffi::MsgWaitForMultipleObjects(
-                    0,
-                    std::ptr::null(),
-                    0,
-                    remaining,
-                    ffi::QS_ALLINPUT,
-                )
+                ffi::MsgWaitForMultipleObjects(0, std::ptr::null(), 0, remaining, ffi::QS_ALLINPUT)
             };
         }
         true

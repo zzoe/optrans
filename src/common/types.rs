@@ -43,8 +43,6 @@ pub enum EncodingMode {
     Gray(u32),
 }
 
-
-
 // ─── 灰度编码配置 ───
 
 /// 合法灰度级数（位宽直映射仅支持 2/4/8/16 级）
@@ -53,10 +51,12 @@ pub const VALID_GRAY_LEVELS: [u32; 4] = [2, 4, 8, 16];
 /// 校验灰度级数是否合法（M8：入口校验，非法值不得进入灰度表构建）
 pub fn validate_gray_levels(levels: u32) -> crate::common::error::OptransResult<()> {
     if !VALID_GRAY_LEVELS.contains(&levels) {
-        return Err(crate::common::error::OptransError::InvalidArgument(format!(
-            "灰度级数必须是 {:?} 之一，当前值: {}",
-            VALID_GRAY_LEVELS, levels
-        )));
+        return Err(crate::common::error::OptransError::InvalidArgument(
+            format!(
+                "灰度级数必须是 {:?} 之一，当前值: {}",
+                VALID_GRAY_LEVELS, levels
+            ),
+        ));
     }
     Ok(())
 }
@@ -186,7 +186,12 @@ impl FormatInfo {
     }
 
     /// 创建数据帧的格式信息（便捷构造器：二值模式）
-    pub fn new_data_binary(seq: u16, block_index: u32, total_blocks: u32, payload_bytes: u32) -> Self {
+    pub fn new_data_binary(
+        seq: u16,
+        block_index: u32,
+        total_blocks: u32,
+        payload_bytes: u32,
+    ) -> Self {
         Self::new_data(seq, block_index, total_blocks, payload_bytes, 0)
     }
 
@@ -227,10 +232,7 @@ impl FormatInfo {
 
 /// 从 FecParity 帧的 block_index 解出 (group_idx, parity_idx)
 pub fn decode_parity_block_index(block_index: u32) -> (u16, u16) {
-    (
-        (block_index >> 16) as u16,
-        (block_index & 0xFFFF) as u16,
-    )
+    ((block_index >> 16) as u16, (block_index & 0xFFFF) as u16)
 }
 
 /// 元数据协议当前版本。
@@ -368,10 +370,12 @@ const MODULE_PIXELS_MAX: u32 = 8;
 /// 验证模块像素参数是否合法
 pub fn validate_module_pixels(pixels: u32) -> crate::common::error::OptransResult<()> {
     if !(MODULE_PIXELS_MIN..=MODULE_PIXELS_MAX).contains(&pixels) || !pixels.is_multiple_of(2) {
-        return Err(crate::common::error::OptransError::InvalidArgument(format!(
-            "模块像素数必须在 {}-{} 之间且为偶数，当前值: {}",
-            MODULE_PIXELS_MIN, MODULE_PIXELS_MAX, pixels
-        )));
+        return Err(crate::common::error::OptransError::InvalidArgument(
+            format!(
+                "模块像素数必须在 {}-{} 之间且为偶数，当前值: {}",
+                MODULE_PIXELS_MIN, MODULE_PIXELS_MAX, pixels
+            ),
+        ));
     }
     Ok(())
 }
@@ -385,41 +389,34 @@ pub fn validate_module_pixels(pixels: u32) -> crate::common::error::OptransResul
 /// - 拒绝 Windows 保留设备名（CON、NUL 等）
 pub fn sanitize_file_name(name: &str) -> crate::common::error::OptransResult<String> {
     // 1. 剥离目录成分（unix 与 windows 分隔符都处理）
-    let base = name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
 
     // 2. 基本合法性
     if base.is_empty() || base == "." || base == ".." {
-        return Err(crate::common::error::OptransError::InvalidArgument(format!(
-            "文件名无效: {:?}",
-            name
-        )));
+        return Err(crate::common::error::OptransError::InvalidArgument(
+            format!("文件名无效: {:?}", name),
+        ));
     }
 
     // 3. 非法字符（含 : 防盘符/NTFS 流）
-    if base.contains(|c: char| {
-        c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')
-    }) {
-        return Err(crate::common::error::OptransError::InvalidArgument(format!(
-            "文件名含非法字符: {:?}",
-            name
-        )));
+    if base
+        .contains(|c: char| c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err(crate::common::error::OptransError::InvalidArgument(
+            format!("文件名含非法字符: {:?}", name),
+        ));
     }
 
     // 4. Windows 保留设备名（含带扩展名形式，如 NUL.txt）
     let stem = base.split('.').next().unwrap_or("").to_ascii_uppercase();
     const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     if RESERVED.contains(&stem.as_str()) {
-        return Err(crate::common::error::OptransError::InvalidArgument(format!(
-            "文件名为系统保留名: {:?}",
-            name
-        )));
+        return Err(crate::common::error::OptransError::InvalidArgument(
+            format!("文件名为系统保留名: {:?}", name),
+        ));
     }
 
     Ok(base.to_string())

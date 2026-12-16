@@ -16,9 +16,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
 use crate::common::error::{OptransError, OptransResult};
-use crate::common::feedback::FeedbackMsg;
 #[cfg(test)]
 use crate::common::feedback::FEEDBACK_VERSION;
+use crate::common::feedback::FeedbackMsg;
 
 /// 反馈通道配置（CLI → 引擎/发送端）
 #[derive(Debug, Clone, Copy)]

@@ -16,5 +16,6 @@ pub mod error;
 pub mod fec;
 pub mod feedback;
 pub mod mask;
+pub mod raptor;
 pub mod reed_solomon_utils;
 pub mod types;

@@ -3,7 +3,7 @@
 //! - **ffi**: CoreGraphics/CoreFoundation 纯 C FFI 绑定（零 objc）
 //! - **capture**: CGDisplayCreateImage 屏幕截取（单屏 + 多屏合成）
 
-pub mod ffi;
 pub mod capture;
 pub mod clipboard;
+pub mod ffi;
 pub mod time;

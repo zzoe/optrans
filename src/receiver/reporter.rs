@@ -53,10 +53,7 @@ impl<C: FeedbackChannel + ?Sized> FeedbackReporter<C> {
         let deficits: Vec<DeficitEntry> = collector
             .group_deficits()
             .into_iter()
-            .map(|(group_idx, deficit)| DeficitEntry {
-                group_idx,
-                deficit,
-            })
+            .map(|(group_idx, deficit)| DeficitEntry { group_idx, deficit })
             .collect();
         self.report_seq = self.report_seq.wrapping_add(1);
         let quality = if window_total == 0 {
@@ -138,8 +135,20 @@ mod tests {
         let m1 = crate::platform::feedback_channel::decode_feedback(&captured[0]).unwrap();
         let m2 = crate::platform::feedback_channel::decode_feedback(&captured[1]).unwrap();
         match (m1, m2) {
-            (Msg::Report { report_seq: s1, quality: q1, session_id: id1, .. },
-             Msg::Report { report_seq: s2, quality: q2, session_id: id2, .. }) => {
+            (
+                Msg::Report {
+                    report_seq: s1,
+                    quality: q1,
+                    session_id: id1,
+                    ..
+                },
+                Msg::Report {
+                    report_seq: s2,
+                    quality: q2,
+                    session_id: id2,
+                    ..
+                },
+            ) => {
                 assert_eq!(s1, 1);
                 assert_eq!(s2, 2);
                 assert_eq!(q1, 90);
@@ -199,6 +208,12 @@ mod tests {
         reporter.done(DoneResult::Ok).unwrap();
         let captured = texts.lock().unwrap();
         let m = crate::platform::feedback_channel::decode_feedback(&captured[0]).unwrap();
-        assert_eq!(m, Msg::Done { session_id: 0xCD, result: DoneResult::Ok });
+        assert_eq!(
+            m,
+            Msg::Done {
+                session_id: 0xCD,
+                result: DoneResult::Ok
+            }
+        );
     }
 }

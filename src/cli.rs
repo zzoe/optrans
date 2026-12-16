@@ -1,80 +1,122 @@
-//! CLI 参数定义
+//! CLI 参数定义（0.29）
 //!
-//! 用户仅需指定 send/receive + 文件路径。
-//! 模块像素、灰度级数等可按显示链路质量调整（`send --module-pixels`、
-//! `send --gray-levels`），其余调优参数为程序内部常量。
+//! 零参数即可用：`optrans send <file>` / `optrans receive`。
+//! 所有调优参数都显示在 `--help` 中，默认 `auto/None` 交给探测与自适应。
 
 use clap::{Parser, Subcommand};
 
 /// optrans（Optical Transfer）— 通过屏幕视觉编码传输文件
 #[derive(Parser, Debug)]
-#[command(name = "optrans", version, about = "通过屏幕视觉编码在远程桌面两端传输文件")]
+#[command(
+    name = "optrans",
+    version,
+    about = "通过屏幕视觉编码在远程桌面两端传输文件"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
 }
 
+fn gray_levels_parser() -> clap::builder::ValueParser {
+    clap::builder::ValueParser::new(|s: &str| -> Result<u32, String> {
+        let v: u32 = s.parse().map_err(|_| format!("不是数字: {}", s))?;
+        if matches!(v, 2 | 4 | 8 | 16) {
+            Ok(v)
+        } else {
+            Err("灰度级数只支持 2/4/8/16".to_string())
+        }
+    })
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// 发送文件：将文件编码为视觉帧并通过全屏窗口显示
+    /// 发送文件：循环显示握手页，收到接收端就绪后探测并发送
     Send {
         /// 待发送的文件路径
         path: std::path::PathBuf,
-        /// 灰度级数（2/4/8/16）。经远程桌面/视频编码传输时用 8：
-        /// 实测级距 24 可稳定解码，16 级的级距仅 12，与视频编码的量化步长
-        /// 同量级，会被抹平导致每帧都卡在 RS 纠错上限边缘。
-        /// 本地显示器直连可用 16（帧数最少）。
-        #[arg(long, default_value_t = crate::common::constants::GRAY_LEVELS_DEFAULT)]
-        gray_levels: u32,
-        /// 每模块像素数（默认 4）。远程桌面链路若做了客户端缩放，可试 3 或 2
-        /// 换取更高容量的帧（接收端会从 finder 自动估算，无需同步参数）。
-        #[arg(long, default_value_t = crate::common::constants::MODULE_PIXELS_DEFAULT,
-              value_parser = clap::value_parser!(u32).range(2..=16))]
-        module_pixels: u32,
-        /// 每帧驻留毫秒数（默认 200）。远程桌面客户端画完一整屏需要时间，
-        /// 实测 3420×2224 客户区下 100ms(10fps) 仅约 21% 截图可用；
-        /// 200ms 时格式信息失败 0/2500、接近 100% 可解。启用 --feedback 后
-        /// 发送端还会据此往下试探（下限约 120ms）自动逼近拐点。
-        /// 本地直连显示器可显式降到 50~100 提速。
-        #[arg(long, default_value_t = crate::common::constants::FRAME_INTERVAL_MS,
-              value_parser = clap::value_parser!(u64).range(20..=5000))]
-        frame_interval_ms: u64,
-        /// 启用带外反馈（剪贴板重定向）：接收端回报缺口，发送端按需重传数据块。
-        /// 默认开启——发送端会停在元数据页等待接收端确认后再传输，
-        /// 因此谁先打开都能正确工作。用 --no-feedback 关闭。
-        /// 仅 Windows 发送端支持；反馈会占用剪贴板。
+        /// 每模块像素数。默认自动探测（4/3/2）；指定后跳过该项探测。
+        /// 远程桌面客户区缩放时，3px 往往比 4px 更快。
+        #[arg(long, value_parser = clap::value_parser!(u32).range(2..=16))]
+        module_pixels: Option<u32>,
+        /// 灰度级数。默认自动探测（4/8/16）；指定后跳过该项探测。
+        /// 经视频编码链路时 8 级通常最稳；本机直连可试 16 级。
+        #[arg(long, value_parser = gray_levels_parser())]
+        gray_levels: Option<u32>,
+        /// 每帧驻留毫秒数。默认 200，启用反馈后按丢帧率自适应（60–1000）。
+        #[arg(long, value_parser = clap::value_parser!(u64).range(20..=5000))]
+        frame_interval_ms: Option<u64>,
+        /// RaptorQ 符号大小（字节）。默认按帧容量自动选择 8192/16384/32768/65535。
+        #[arg(long, value_parser = clap::value_parser!(u16).range(512..=65535))]
+        symbol_size: Option<u16>,
+        /// 分卷大小（字节）。默认 64 MiB；每卷源块数必须 ≤255。
+        /// 增大分卷会提高单块内存峰值（约 2× 分卷大小）。
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1 << 20..=(1u64 << 62)))]
+        volume_size: Option<u64>,
+        /// 探测策略：auto（默认，小文件跳过全量探测）/ off（用默认参数）/ p1（只探测分辨率）。
+        #[arg(long, value_name = "auto|off|p1", default_value = "auto")]
+        probe: String,
+        /// 启用断点续传（默认开启）。接收端把进度保存到 `<输出>.optrans-resume`。
+        #[arg(long, default_value_t = true)]
+        resume: bool,
+        /// 关闭断点续传。
+        #[arg(long = "no-resume")]
+        no_resume: bool,
+        /// 启用剪贴板反馈（默认开启）。反馈会占用剪贴板。
         #[arg(long, default_value_t = true)]
         feedback: bool,
-        /// 关闭带外反馈（默认开启）。关闭后发送端无法确认接收端已收到元数据，
-        /// 会改为短暂驻留后盲发。
+        /// 关闭剪贴板反馈（不推荐：发送端将无法确认接收端就绪）。
         #[arg(long = "no-feedback")]
         no_feedback: bool,
-        /// 每组实际发送的 FEC 校验分片数（≤ 默认 m）。不指定时：反馈模式给 16，
-        /// 否则给全量 m。反馈模式下 ARQ 可补缺口，16 个 parity 已足够覆盖实测
-        /// 2~5 块的组缺口，却少发大量空口帧。
+        /// 每 N 个数据帧回报一次进度（默认 8）。
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=512))]
+        report_interval: Option<u16>,
+        /// 等待接收端就绪/确认的总超时（毫秒）。0 表示一直等待（默认 0）。
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=86_400_000))]
+        timeout_ms: Option<u64>,
+        /// 预留：UDP 反馈地址（如 192.168.1.2:47029）。beta.1 仅剪贴板可用。
         #[arg(long)]
-        fec_parity: Option<u16>,
-        /// EOT 后等待反馈/重传的超时（毫秒）。默认 30000（ARQ 需多轮重传+反馈回落）。
-        #[arg(long, default_value_t = 30000)]
-        feedback_timeout_ms: u64,
+        udp: Option<String>,
     },
-    /// 接收文件：从全屏截取视觉帧并解码复原文件
+    /// 接收文件：截屏解码视觉帧并复原文件
     Receive {
-        /// 输出文件路径（可选；不指定时从发送端元数据解析文件名）
+        /// 输出文件路径（可选；不指定时使用发送端文件名，冲突自动加 .1/.2）
         output: Option<std::path::PathBuf>,
-        /// 启用带外反馈：把缺口快照/结果写入本机剪贴板供远程发送端读取。
-        /// 默认开启；用 --no-feedback 关闭。会占用剪贴板。
+        /// 强制按指定模块像素解码（默认从 finder 几何自动估算）。
+        #[arg(long, value_parser = clap::value_parser!(u32).range(2..=16))]
+        module_pixels: Option<u32>,
+        /// 强制按指定灰度级解码（默认读取发送端提交参数）。
+        #[arg(long, value_parser = gray_levels_parser())]
+        gray_levels: Option<u32>,
+        /// 强制按指定符号大小解码（压过发送端提交值，仅调试用）。
+        #[arg(long, value_parser = clap::value_parser!(u16).range(512..=65535))]
+        symbol_size: Option<u16>,
+        /// 分卷大小覆盖（续传匹配用，默认取发送端握手值）。
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1 << 20..=(1u64 << 62)))]
+        volume_size: Option<u64>,
+        /// 启用断点续传（默认开启）。
+        #[arg(long, default_value_t = true)]
+        resume: bool,
+        /// 关闭断点续传。
+        #[arg(long = "no-resume")]
+        no_resume: bool,
+        /// 启用剪贴板反馈（默认开启）。
         #[arg(long, default_value_t = true)]
         feedback: bool,
-        /// 关闭带外反馈（默认开启）。
+        /// 关闭剪贴板反馈。
         #[arg(long = "no-feedback")]
         no_feedback: bool,
-        /// 每收到 N 个新帧上报一次缺口快照。默认 8。
-        #[arg(long, default_value_t = 8)]
-        feedback_interval: usize,
-        /// 收到 EOT 后等待重传至文件完整的超时（毫秒）。默认 30000。
-        #[arg(long, default_value_t = 30000)]
-        feedback_timeout_ms: u64,
+        /// 每 N 个数据帧回报一次进度（默认 8）。
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=512))]
+        report_interval: Option<u16>,
+        /// 无进展超时（毫秒，默认 15000），超时上报告失败并退出。
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1000..=600_000))]
+        timeout_ms: Option<u64>,
+        /// 截屏轮询间隔（毫秒，默认 30）。
+        #[arg(long, value_parser = clap::value_parser!(u64).range(5..=1000))]
+        poll_interval_ms: Option<u64>,
+        /// 预留：UDP 反馈监听地址（beta.1 仅剪贴板可用）。
+        #[arg(long)]
+        udp: Option<String>,
     },
 }
 

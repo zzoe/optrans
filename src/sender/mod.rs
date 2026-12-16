@@ -8,3 +8,6 @@
 pub mod chunker;
 pub mod progress;
 pub mod transmit;
+
+/// 0.29 发送端（握手页 → 探测 → 提交 → RaptorQ 数据）
+pub mod run29;

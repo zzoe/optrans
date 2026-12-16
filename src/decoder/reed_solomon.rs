@@ -97,9 +97,11 @@ impl RsDecoder {
         }
 
         // 读取总数据长度
-        let total_len = u32::from_le_bytes(encoded[..4].try_into().map_err(|_| {
-            OptransError::RsDecode("读取长度头失败".to_string())
-        })?) as usize;
+        let total_len = u32::from_le_bytes(
+            encoded[..4]
+                .try_into()
+                .map_err(|_| OptransError::RsDecode("读取长度头失败".to_string()))?,
+        ) as usize;
 
         if total_len == 0 {
             return Ok(Vec::new());
@@ -213,7 +215,10 @@ mod tests {
         encoded[3] = 0x7F;
 
         let decoder = RsDecoder::new();
-        assert!(decoder.decode(&encoded).is_err(), "旧接口应因块数不匹配报错");
+        assert!(
+            decoder.decode(&encoded).is_err(),
+            "旧接口应因块数不匹配报错"
+        );
 
         let decoded = decoder.decode_with_len(&encoded, data.len()).unwrap();
         assert_eq!(decoded, data);

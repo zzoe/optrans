@@ -46,7 +46,10 @@ impl WinClipboardChannel {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        Err(OptransError::Win32(format!("OpenClipboard 失败: {}", last_error())))
+        Err(OptransError::Win32(format!(
+            "OpenClipboard 失败: {}",
+            last_error()
+        )))
     }
 }
 

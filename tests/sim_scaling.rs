@@ -2,9 +2,7 @@
 //! 用于验证分辨率/缩放比例不一致是否导致接收端无法识别 Meta 帧。
 
 use optrans::common::types::{EncodingMode, FrameType, GrayEncodingConfig, MetaPayload};
-use optrans::decoder::decode::{
-    decode_format_info, decode_frame, decode_meta_origin_sweep,
-};
+use optrans::decoder::decode::{decode_format_info, decode_frame, decode_meta_origin_sweep};
 use optrans::decoder::locate::locate_frame_all_with_diag;
 use optrans::encoder::frame::Frame;
 use optrans::encoder::render::render_frame_default;
@@ -29,7 +27,14 @@ fn meta() -> MetaPayload {
 /// 发送端渲染（与 transmit.rs 相同的 Meta 二值渲染）
 fn render_sender(modules_w: u32, modules_h: u32) -> Vec<u8> {
     let frame = Frame::new_metadata(&meta(), 0).unwrap();
-    render_frame_default(&frame, MP, modules_w, modules_h, &GrayEncodingConfig::new(2).unwrap(), false)
+    render_frame_default(
+        &frame,
+        MP,
+        modules_w,
+        modules_h,
+        &GrayEncodingConfig::new(2).unwrap(),
+        false,
+    )
 }
 
 /// 合成"截屏"：黑底屏幕，帧图案从 (MARGIN, MARGIN) 开始，按 (scale_x, scale_y) 最近邻缩放
@@ -74,9 +79,18 @@ fn receiver_sees_meta_diag(screen: &[u8], w: i32, h: i32, verbose: bool) -> bool
         if verbose && i < 5 {
             println!(
                 "[diag]   cand{}: tl=({:.1},{:.1}) tr=({:.1},{:.1}) bl=({:.1},{:.1}) ms={:.2} modules={}x{} found={} verified={}",
-                i, loc.tl.center_x, loc.tl.center_y, loc.tr.center_x, loc.tr.center_y,
-                loc.bl.center_x, loc.bl.center_y, loc.tl.module_size, loc.modules_w, loc.modules_h,
-                diag.candidates_found, diag.candidates_verified
+                i,
+                loc.tl.center_x,
+                loc.tl.center_y,
+                loc.tr.center_x,
+                loc.tr.center_y,
+                loc.bl.center_x,
+                loc.bl.center_y,
+                loc.tl.module_size,
+                loc.modules_w,
+                loc.modules_h,
+                diag.candidates_found,
+                diag.candidates_verified
             );
         }
         match decode_format_info(screen, w, h, loc) {
@@ -101,7 +115,10 @@ fn receiver_sees_meta_diag(screen: &[u8], w: i32, h: i32, verbose: bool) -> bool
                         }
                     }
                 } else if verbose && i < 5 {
-                    println!("[diag]   cand{} => format ok but type={:?}", i, info.frame_type);
+                    println!(
+                        "[diag]   cand{} => format ok but type={:?}",
+                        i, info.frame_type
+                    );
                 }
             }
             Err(e) => {
@@ -115,7 +132,15 @@ fn receiver_sees_meta_diag(screen: &[u8], w: i32, h: i32, verbose: bool) -> bool
 }
 
 /// 场景 runner：发送端屏幕 (sw×sh) → 接收端截屏 (sw×sh) 按 scale 缩放
-fn scenario(name: &str, sw: usize, sh: usize, scale_x: f64, scale_y: f64, cap_w: usize, cap_h: usize) -> bool {
+fn scenario(
+    name: &str,
+    sw: usize,
+    sh: usize,
+    scale_x: f64,
+    scale_y: f64,
+    cap_w: usize,
+    cap_h: usize,
+) -> bool {
     let modules_w = ((sw - MARGIN * 2) / MP as usize) as u32;
     let modules_h = ((sh - MARGIN * 2) / MP as usize) as u32;
     let frame = render_sender(modules_w, modules_h);
@@ -151,7 +176,10 @@ fn sim_uniform_08() {
         &frame,
         modules_w as usize * MP as usize,
         modules_h as usize * MP as usize,
-        2048, 1280, 0.8, 0.8,
+        2048,
+        1280,
+        0.8,
+        0.8,
     );
     let ok = receiver_sees_meta_diag(&screen, 2048, 1280, true);
     println!("[sim] uniform0.8 => meta_decoded={ok}");
@@ -167,34 +195,62 @@ fn sim_data_frame_nonuniform() {
     let modules_w = ((2048 - MARGIN * 2) / MP as usize) as u32; // 502
     let modules_h = ((1280 - MARGIN * 2) / MP as usize) as u32; // 310
 
-    let block = BlockData { index: 0, data: vec![0xA5u8; 40_000] };
+    let block = BlockData {
+        index: 0,
+        data: vec![0xA5u8; 40_000],
+    };
     let frame = optrans::encoder::frame::Frame::new_data_merged(
-        &[&block], 1, 1, 1, // seq=1, total_blocks=1, gray mode
+        &[&block],
+        1,
+        1,
+        1, // seq=1, total_blocks=1, gray mode
     )
     .unwrap();
     let pixels = render_frame_default(
-        &frame, MP, modules_w, modules_h, &GrayEncodingConfig::new(16).unwrap(), false,
+        &frame,
+        MP,
+        modules_w,
+        modules_h,
+        &GrayEncodingConfig::new(16).unwrap(),
+        false,
     );
 
     let screen = compose_screen(
         &pixels,
         modules_w as usize * MP as usize,
         modules_h as usize * MP as usize,
-        2048, 1232, 1.0, 0.9625,
+        2048,
+        1232,
+        1.0,
+        0.9625,
     );
 
     let mut decoded_payload: Option<Vec<u8>> = None;
-    for (i, (loc, _)) in locate_frame_all_with_diag(&screen, 2048, 1232).iter().enumerate() {
+    for (i, (loc, _)) in locate_frame_all_with_diag(&screen, 2048, 1232)
+        .iter()
+        .enumerate()
+    {
         let fmt = decode_format_info(&screen, 2048, 1232, loc);
         eprintln!(
             "[dbg] cand{}: modules={}x{} tl=({:.2},{:.2}) bl=({:.2},{:.2}) fmt={:?}",
-            i, loc.modules_w, loc.modules_h,
-            loc.tl.center_x, loc.tl.center_y, loc.bl.center_x, loc.bl.center_y,
-            fmt.as_ref().map(|f| (f.frame_type, f.payload_bytes)).map_err(|e| e.to_string())
+            i,
+            loc.modules_w,
+            loc.modules_h,
+            loc.tl.center_x,
+            loc.tl.center_y,
+            loc.bl.center_x,
+            loc.bl.center_y,
+            fmt.as_ref()
+                .map(|f| (f.frame_type, f.payload_bytes))
+                .map_err(|e| e.to_string())
         );
         if let Ok(f) = decode_frame(&screen, 2048, 1232, loc, &EncodingMode::Auto) {
             if f.frame_type == FrameType::Data && !f.payload.is_empty() {
-                eprintln!("[dbg] cand{} decoded data payload len={}", i, f.payload.len());
+                eprintln!(
+                    "[dbg] cand{} decoded data payload len={}",
+                    i,
+                    f.payload.len()
+                );
                 decoded_payload = Some(f.payload);
                 break;
             }
@@ -239,7 +295,10 @@ fn sim_gray4_auto_detect_levels() {
         &pixels,
         modules_w as usize * MP as usize,
         modules_h as usize * MP as usize,
-        2048, 1280, 1.0, 1.0,
+        2048,
+        1280,
+        1.0,
+        1.0,
     );
 
     let mut decoded = None;
@@ -252,7 +311,11 @@ fn sim_gray4_auto_detect_levels() {
         }
     }
     let f = decoded.expect("4 级灰度数据帧应能被 Auto 模式解码");
-    assert_eq!(f.encoding_mode, EncodingMode::Gray(4), "应自动识别为 4 级灰度");
+    assert_eq!(
+        f.encoding_mode,
+        EncodingMode::Gray(4),
+        "应自动识别为 4 级灰度"
+    );
     assert_eq!(f.payload.len(), frame.format_info.payload_bytes as usize);
 }
 
@@ -286,7 +349,10 @@ fn sim_gray4_with_binary_mode_bit_falls_back() {
         &pixels,
         modules_w as usize * MP as usize,
         modules_h as usize * MP as usize,
-        2048, 1280, 1.0, 1.0,
+        2048,
+        1280,
+        1.0,
+        1.0,
     );
 
     let mut decoded = None;
@@ -337,7 +403,10 @@ fn sim_gray4_with_lifted_black_level() {
         &pixels,
         modules_w as usize * MP as usize,
         modules_h as usize * MP as usize,
-        2048, 1280, 1.0, 1.0,
+        2048,
+        1280,
+        1.0,
+        1.0,
     );
 
     let mut decoded = None;
@@ -403,7 +472,10 @@ fn sim_gray16_with_pixel_noise() {
         &pixels,
         modules_w as usize * MP as usize,
         modules_h as usize * MP as usize,
-        2048, 1280, 1.0, 1.0,
+        2048,
+        1280,
+        1.0,
+        1.0,
     );
 
     let mut decoded = None;
@@ -440,7 +512,10 @@ fn sim_meta_origin_sweep_recovers_tl_offset() {
         &pixels,
         modules_w as usize * MP as usize,
         modules_h as usize * MP as usize,
-        2048, 1280, 1.0, 1.0,
+        2048,
+        1280,
+        1.0,
+        1.0,
     );
 
     let cands = locate_frame_all_with_diag(&screen, 2048, 1280);

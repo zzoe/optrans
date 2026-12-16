@@ -6,7 +6,7 @@
 //! - **frame**: 帧组装，支持元数据帧、数据帧（多块合并）、EOT 帧、FEC 校验帧
 //! - **render**: 帧到 RGBA 像素缓冲区渲染，支持 2/4/8/16 级灰度编码
 
+pub mod frame;
 pub mod pattern;
 pub mod reed_solomon;
-pub mod frame;
 pub mod render;

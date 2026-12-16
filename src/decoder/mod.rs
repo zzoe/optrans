@@ -6,7 +6,7 @@
 //! - **reed_solomon**: RS(255,217) 帧内纠错解码
 //! - **decode**: 帧解码，包括格式信息解码（多数投票 + CRC 校验）和载荷解码
 
-pub mod locate;
-pub mod extract;
-pub mod reed_solomon;
 pub mod decode;
+pub mod extract;
+pub mod locate;
+pub mod reed_solomon;

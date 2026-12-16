@@ -206,7 +206,9 @@ fn find_finder_at_corner(
                         // x 是 pattern 之后的第一个像素，pattern 最后像素在 x-1
                         // center = 第3段(中央黑块)的中点 = x - s[4] - s[3] - s[2]/2
                         let center_x = (x as f64)
-                            - (state_count[4] as f64 + state_count[3] as f64 + state_count[2] as f64 / 2.0);
+                            - (state_count[4] as f64
+                                + state_count[3] as f64
+                                + state_count[2] as f64 / 2.0);
                         // 模块尺寸由内部 3 段估计（端段可能被合并污染）
                         let mid_sum = (state_count[1] + state_count[2] + state_count[3]) as f64;
                         let module_size = mid_sum / 5.0;
@@ -214,10 +216,9 @@ fn find_finder_at_corner(
                         // 验证找到的中心是否接近预期位置
                         if (center_x - expected_cx).abs() < (search_radius + 5 * m) as f64 {
                             // 垂直验证（同时测量垂直模块尺寸并精修 Y 中心）
-                            if let Some((v_ms, v_ms_alt, center_y)) = verify_finder_vertical_at(
-                                pixels, w, h,
-                                center_x, scan_y as f64,
-                            ) {
+                            if let Some((v_ms, v_ms_alt, center_y)) =
+                                verify_finder_vertical_at(pixels, w, h, center_x, scan_y as f64)
+                            {
                                 return Some((center_x, center_y, module_size, v_ms, v_ms_alt));
                             }
                         }
@@ -387,7 +388,9 @@ fn find_finder_candidates(pixels: &[u8], w: usize, h: usize) -> Vec<FinderCandid
                         // x 是 pattern 之后的第一个像素，pattern 最后像素在 x-1
                         // center = 第3段(中央黑块)的中点 = x - s[4] - s[3] - s[2]/2
                         let center_x = (x as f64)
-                            - (state_count[4] as f64 + state_count[3] as f64 + state_count[2] as f64 / 2.0);
+                            - (state_count[4] as f64
+                                + state_count[3] as f64
+                                + state_count[2] as f64 / 2.0);
                         let center_y = y as f64;
                         // 模块尺寸由内部 3 段估计（端段可能被合并污染）
                         let mid_sum = (state_count[1] + state_count[2] + state_count[3]) as f64;
@@ -613,8 +616,8 @@ fn check_vertical_pattern_sized(
             if state_idx == 4 {
                 if check_finder_ratio(&state_count) {
                     // y 是 pattern 之后的第一个像素，pattern 最后像素在 y-1
-                    let center_y =
-                        (y as f64) - (state_count[4] as f64
+                    let center_y = (y as f64)
+                        - (state_count[4] as f64
                             + state_count[3] as f64
                             + state_count[2] as f64 / 2.0);
                     let (ms, ms_alt) = sized_estimates(&state_count);
@@ -654,10 +657,7 @@ fn sized_estimates(state_count: &[i32; 5]) -> (f64, f64) {
 }
 
 /// 合并位置过近的候选点
-fn merge_nearby_candidates(
-    candidates: &[FinderCandidate],
-    max_dist: f64,
-) -> Vec<FinderCandidate> {
+fn merge_nearby_candidates(candidates: &[FinderCandidate], max_dist: f64) -> Vec<FinderCandidate> {
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -818,10 +818,7 @@ fn cluster_by_module_size(candidates: &[FinderCandidate]) -> Vec<Vec<&FinderCand
 /// 的隐性根因之一）。预算只限制计算量，不限制结果收集；真实场景
 /// verified ≤ 数百时 C(n,3) ≪ 预算，只有极端噪声才触顶（触顶保留已收集
 /// 结果，由排序+截断保证真帧不被丢）。
-fn search_triangles(
-    candidates: &[&FinderCandidate],
-    results: &mut Vec<(FrameLocation, f64)>,
-) {
+fn search_triangles(candidates: &[&FinderCandidate], results: &mut Vec<(FrameLocation, f64)>) {
     let n = candidates.len();
     if n < 3 {
         return;
@@ -871,7 +868,8 @@ fn search_triangles(
                 // 原约束 dy > 0.25*dx 过于宽松（对于 2500px 帧允许 625px 的 y 偏移），
                 // 导致帧中部假 finder 被误选为 TR，产生错误仿射变换。
                 let dy = (tr_cand.center_y - tl_cand.center_y).abs();
-                let avg_m_a = (tl_cand.module_size + tr_cand.module_size + bl_cand.module_size) / 3.0;
+                let avg_m_a =
+                    (tl_cand.module_size + tr_cand.module_size + bl_cand.module_size) / 3.0;
                 if dy > avg_m_a * 5.0 {
                     continue;
                 }
@@ -887,7 +885,8 @@ fn search_triangles(
                 // 修复为基于模块尺寸的绝对约束：finder pattern 本身宽 7 模块，
                 // 10 模块容差足够覆盖定位抖动，又远小于帧宽/高。
                 let dx_bl = bl_cand.center_x - tl_cand.center_x;
-                let avg_m_b = (tl_cand.module_size + tr_cand.module_size + bl_cand.module_size) / 3.0;
+                let avg_m_b =
+                    (tl_cand.module_size + tr_cand.module_size + bl_cand.module_size) / 3.0;
                 if dx_bl.abs() > avg_m_b * 10.0 {
                     continue;
                 }
@@ -921,8 +920,7 @@ fn search_triangles(
                 // 实测可达 ±30%（ms=2.0~8.0 混杂噪声场景），过严的容差会拒绝
                 // 真三角形（三角组=0）。真假帧由 CRC + payload 校验裁决，
                 // 此约束只排除 ms 量级完全不同的噪声组合。
-                let avg_m =
-                    (tl_cand.module_size + tr_cand.module_size + bl_cand.module_size) / 3.0;
+                let avg_m = (tl_cand.module_size + tr_cand.module_size + bl_cand.module_size) / 3.0;
                 let diff_tl = (tl_cand.module_size - avg_m).abs();
                 let diff_tr = (tr_cand.module_size - avg_m).abs();
                 let diff_bl = (bl_cand.module_size - avg_m).abs();
@@ -944,10 +942,8 @@ fn search_triangles(
                 // 非整数缩放下垂直模块尺寸的单一估计有量化偏差（如 3.86→4.0），
                 // 会导致 modules_h 估算错 10+ 模块。两种估计各生成一个候选，
                 // 由格式信息 CRC 裁决哪个正确。
-                let avg_vm = (tl_cand.v_module_size
-                    + tr_cand.v_module_size
-                    + bl_cand.v_module_size)
-                    / 3.0;
+                let avg_vm =
+                    (tl_cand.v_module_size + tr_cand.v_module_size + bl_cand.v_module_size) / 3.0;
                 let avg_vm_alt = (tl_cand.v_module_size_alt
                     + tr_cand.v_module_size_alt
                     + bl_cand.v_module_size_alt)
@@ -1069,9 +1065,7 @@ pub fn locate_frame_all_with_stats(
     width: i32,
     height: i32,
 ) -> (Vec<(FrameLocation, LocateDiagnostics)>, LocateDiagnostics) {
-    let empty_stats = |found: usize, verified: usize| {
-        LocateDiagnostics::new(found, verified, &[])
-    };
+    let empty_stats = |found: usize, verified: usize| LocateDiagnostics::new(found, verified, &[]);
 
     if width < 50 || height < 50 {
         return (Vec::new(), empty_stats(0, 0));
@@ -1114,11 +1108,7 @@ pub fn locate_frame_all_with_stats(
 }
 
 /// 在像素缓冲区中定位帧，返回所有候选。
-pub fn locate_frame_all(
-    pixels: &[u8],
-    width: i32,
-    height: i32,
-) -> Vec<FrameLocation> {
+pub fn locate_frame_all(pixels: &[u8], width: i32, height: i32) -> Vec<FrameLocation> {
     if width < 50 || height < 50 {
         return Vec::new();
     }

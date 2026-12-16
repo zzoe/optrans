@@ -10,7 +10,10 @@
 
 // 发送路径整体为 Windows-only（非 Windows 平台仅提供 run_send 存根），
 // 这些函数/导入在非 Windows 平台不被引用。
-#![cfg_attr(not(target_os = "windows"), allow(dead_code, unused_imports, unused_variables))]
+#![cfg_attr(
+    not(target_os = "windows"),
+    allow(dead_code, unused_imports, unused_variables)
+)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +22,6 @@ use std::thread;
 use crate::common::constants;
 use crate::common::error::{OptransError, OptransResult};
 use crate::common::fec::{FecEncoder, FecParams, fec_group_count, group_to_block};
-use crate::sender::chunker::read_blocks_range;
 use crate::common::types::{BlockData, GrayEncodingConfig, MetaPayload};
 use crate::encoder::frame::Frame;
 use crate::encoder::render::render_frame_default;
@@ -27,6 +29,7 @@ use crate::encoder::render::render_frame_default;
 use crate::platform::win32::helpers::DisplayGuard;
 #[cfg(target_os = "windows")]
 use crate::platform::win32::window::SenderWindow;
+use crate::sender::chunker::read_blocks_range;
 
 use log::{debug, info, warn};
 
@@ -76,8 +79,7 @@ fn calculate_frame_capacity(
     // 顶部进度带从帧容量里扣除：UI 带 + 帧边距是两段独立的区域，
     // 帧图案必须整体下移 UI_BAND，否则进度条会挤占 finder 上方的静默区。
     let ui_band = crate::common::constants::UI_BAND_PX;
-    let modules_h =
-        ((screen_h as u32).saturating_sub(frame_margin * 2 + ui_band)) / module_pixels;
+    let modules_h = ((screen_h as u32).saturating_sub(frame_margin * 2 + ui_band)) / module_pixels;
 
     let (m_w, m_h, payload) = frame_capacity_for_modules(modules_w, modules_h, gray_config);
     (m_w, m_h, payload)
@@ -133,8 +135,8 @@ impl FeedbackLink {
     /// 只接受该会话的报文，避免剪贴板里上一轮残留的 REPORT 被误当成本次
     /// 锁定信号（否则会提前开跑并把会话绑定到旧 id，后续真实反馈全被丢弃）。
     fn start(expected_session: u32) -> (Self, u16) {
-        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         // 先同步读一次当前剪贴板，记录本会话残留 REPORT 的序号作为基线。
         // 只有出现「与基线不同」的序号才算接收端真正开始回报（锁定），
@@ -580,7 +582,10 @@ pub fn run_send(
         let (link, baseline) = FeedbackLink::start(session_id);
         lock_baseline = baseline;
         if baseline != 0 {
-            info!("剪贴板存在本文件上一轮的反馈残留（report_seq={}），等待新回报", baseline);
+            info!(
+                "剪贴板存在本文件上一轮的反馈残留（report_seq={}），等待新回报",
+                baseline
+            );
         }
         Some(link)
     } else {
@@ -657,12 +662,8 @@ pub fn run_send(
                     META_RESEND_MS
                 );
             }
-            if last_wait_log.elapsed()
-                >= std::time::Duration::from_millis(META_LOCK_TIMEOUT_MS)
-            {
-                warn!(
-                    "仍在等待接收端确认元数据：请确认接收端已启动、且两端剪贴板通道可用"
-                );
+            if last_wait_log.elapsed() >= std::time::Duration::from_millis(META_LOCK_TIMEOUT_MS) {
+                warn!("仍在等待接收端确认元数据：请确认接收端已启动、且两端剪贴板通道可用");
                 last_wait_log = std::time::Instant::now();
             }
             if !window.wait_with_message_pump(META_RESEND_MS) {
@@ -755,19 +756,19 @@ pub fn run_send(
             };
             let refs: Vec<&BlockData> = blocks.iter().collect();
             let seq = entry.seq;
-            let frame = match Frame::new_data_merged(
-                &refs,
-                seq,
-                total_blocks,
-                encoding_mode_bit,
-            ) {
+            let frame = match Frame::new_data_merged(&refs, seq, total_blocks, encoding_mode_bit) {
                 Ok(f) => f,
                 Err(e) => {
                     warn!("构建数据帧失败（seq={}）: {}", seq, e);
                     return;
                 }
             };
-            debug!("  [DATA] seq={} blocks={}-{}", seq, entry.start_block, entry.start_block + entry.block_count - 1);
+            debug!(
+                "  [DATA] seq={} blocks={}-{}",
+                seq,
+                entry.start_block,
+                entry.start_block + entry.block_count - 1
+            );
             if !emit(&frame) {
                 return;
             }
@@ -792,7 +793,10 @@ pub fn run_send(
                     return;
                 }
             };
-            debug!("  [PARITY] seq={} g={} p={}", entry.seq, entry.group_idx, entry.parity_idx);
+            debug!(
+                "  [PARITY] seq={} g={} p={}",
+                entry.seq, entry.group_idx, entry.parity_idx
+            );
             if !emit(&frame) {
                 return;
             }
@@ -833,7 +837,10 @@ pub fn run_send(
                     if let Some(next) = rate.observe(q, wt) {
                         info!(
                             "速率闭环: 质量 {}% / 缺 {} 块 → 帧间隔 {}ms → {}ms",
-                            q, missing, rate.interval(), next
+                            q,
+                            missing,
+                            rate.interval(),
+                            next
                         );
                     }
                 }
@@ -1043,10 +1050,7 @@ fn run_arq(
     let mut last_progress = Instant::now();
     let mut round = 0u32;
 
-    info!(
-        "进入 ARQ 等待窗口（超时 {}ms）",
-        cfg.wait_timeout_ms
-    );
+    info!("进入 ARQ 等待窗口（超时 {}ms）", cfg.wait_timeout_ms);
 
     loop {
         if !window.process_messages() {
@@ -1093,7 +1097,10 @@ fn run_arq(
         if let Some(next) = rate.observe(quality, samples) {
             info!(
                 "ARQ 速率闭环: 质量 {}% / 缺 {} 块 → 帧间隔 {}ms → {}ms",
-                quality, missing_count, rate.interval(), next
+                quality,
+                missing_count,
+                rate.interval(),
+                next
             );
         }
         let interval = rate.interval();
@@ -1442,10 +1449,7 @@ mod tests {
     }
 
     /// 旧全量 FEC 编码（对照实现，与被删除的 build_parity_shards 逻辑一致）
-    fn build_parity_shards_legacy(
-        manifest: &FileManifest,
-        block_size: usize,
-    ) -> Vec<Vec<Vec<u8>>> {
+    fn build_parity_shards_legacy(manifest: &FileManifest, block_size: usize) -> Vec<Vec<Vec<u8>>> {
         let k = constants::FEC_DATA_SHARDS;
         let encoder = FecEncoder::new().unwrap();
         let total_blocks = manifest.blocks.len();
@@ -1575,9 +1579,8 @@ mod tests {
             if merged.is_empty() {
                 break;
             }
-            legacy_frames.push(
-                Frame::new_data_merged(&merged, global_seq, total_blocks, mode_bit).unwrap(),
-            );
+            legacy_frames
+                .push(Frame::new_data_merged(&merged, global_seq, total_blocks, mode_bit).unwrap());
             global_seq = global_seq.wrapping_add(1);
         }
         let m = constants::FEC_PARITY_SHARDS;

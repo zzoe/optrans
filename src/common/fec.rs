@@ -180,10 +180,7 @@ impl FecDecoder {
     /// # 算法
     /// 逐字节位置 i 做 RS(k+m, k) 解码：构造 k+m 字节的 msg（缺失位置填 0），
     /// 将缺失位置索引作为 erasures 传给 decoder.correct，恢复后取前 k 字节。
-    pub fn reconstruct_data(
-        &self,
-        shards: &mut [Option<Vec<u8>>],
-    ) -> OptransResult<Vec<Vec<u8>>> {
+    pub fn reconstruct_data(&self, shards: &mut [Option<Vec<u8>>]) -> OptransResult<Vec<Vec<u8>>> {
         let k = self.k;
         let m = self.m;
 
@@ -242,15 +239,8 @@ impl FecDecoder {
         let shard_refs: Vec<Option<&[u8]>> = shards.iter().map(|s| s.as_deref()).collect();
         let workers = column_worker_count(shard_size);
         if workers <= 1 {
-            recovered = decode_shard_columns(
-                self.decoder,
-                &shard_refs,
-                &shorts,
-                k,
-                m,
-                0,
-                shard_size,
-            )?;
+            recovered =
+                decode_shard_columns(self.decoder, &shard_refs, &shorts, k, m, 0, shard_size)?;
         } else {
             let chunk = shard_size.div_ceil(workers);
             let ranges: Vec<(usize, usize)> = (0..workers)
@@ -507,9 +497,7 @@ mod tests {
         let encoder = FecEncoder::new().unwrap();
         let k = FEC_DATA_SHARDS;
         let shard_size = 256;
-        let data: Vec<Vec<u8>> = (0..k)
-            .map(|i| vec![(i % 256) as u8; shard_size])
-            .collect();
+        let data: Vec<Vec<u8>> = (0..k).map(|i| vec![(i % 256) as u8; shard_size]).collect();
 
         let parity = encoder.encode(&data).unwrap();
         assert_eq!(parity.len(), FEC_PARITY_SHARDS);
@@ -550,7 +538,12 @@ mod tests {
         let decoder = FecDecoder::new().unwrap();
         let recovered = decoder.reconstruct_data(&mut shards).unwrap();
         for (i, s) in recovered.iter().enumerate() {
-            assert_eq!(s, &vec![((i * 7) % 256) as u8; shard_size], "分片 {} 恢复错误", i);
+            assert_eq!(
+                s,
+                &vec![((i * 7) % 256) as u8; shard_size],
+                "分片 {} 恢复错误",
+                i
+            );
         }
     }
 
@@ -560,9 +553,7 @@ mod tests {
         let encoder = FecEncoder::new().unwrap();
         let k = FEC_DATA_SHARDS;
         let shard_size = 64;
-        let data: Vec<Vec<u8>> = (0..k)
-            .map(|i| vec![i as u8; shard_size])
-            .collect();
+        let data: Vec<Vec<u8>> = (0..k).map(|i| vec![i as u8; shard_size]).collect();
 
         let parity = encoder.encode(&data).unwrap();
 
@@ -624,7 +615,11 @@ mod tests {
         let k = FEC_DATA_SHARDS;
         let shard_size = 8192;
         let data: Vec<Vec<u8>> = (0..k)
-            .map(|i| (0..shard_size).map(|j| ((i * 31 + j * 7) % 256) as u8).collect())
+            .map(|i| {
+                (0..shard_size)
+                    .map(|j| ((i * 31 + j * 7) % 256) as u8)
+                    .collect()
+            })
             .collect();
 
         let parity = encoder.encode(&data).unwrap();
@@ -793,10 +788,7 @@ mod tests {
             group_members_versioned(0, 1, num_groups, total, k),
             vec![3, 4, 5]
         );
-        assert_eq!(
-            group_members_versioned(0, 2, num_groups, total, k),
-            vec![6]
-        );
+        assert_eq!(group_members_versioned(0, 2, num_groups, total, k), vec![6]);
         for g in 0..num_groups as u16 {
             for (p, &b) in group_members_versioned(0, g, num_groups, total, k)
                 .iter()
@@ -818,10 +810,7 @@ mod tests {
             group_members_versioned(1, 1, num_groups, total, k),
             vec![1, 4]
         );
-        assert_eq!(
-            group_block_index_versioned(1, 1, 1, num_groups, k),
-            4
-        );
+        assert_eq!(group_block_index_versioned(1, 1, 1, num_groups, k), 4);
     }
 
     #[test]

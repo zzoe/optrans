@@ -22,5 +22,6 @@ pub use common::feedback::{DeficitEntry, DoneResult, FeedbackMsg, FeedbackSnapsh
 pub mod decoder;
 pub mod encoder;
 pub mod platform;
+pub mod protocol;
 pub mod receiver;
 pub mod sender;

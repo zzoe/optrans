@@ -61,7 +61,14 @@ impl AffineTransform {
         let base_x = loc.tl.center_x - dst_dx_x * 3.5 - dst_dy_x * 3.5;
         let base_y = loc.tl.center_y - dst_dx_y * 3.5 - dst_dy_y * 3.5;
 
-        AffineTransform { dst_dx_x, dst_dx_y, dst_dy_x, dst_dy_y, base_x, base_y }
+        AffineTransform {
+            dst_dx_x,
+            dst_dx_y,
+            dst_dy_x,
+            dst_dy_y,
+            base_x,
+            base_y,
+        }
     }
 
     /// 模块中心 → 像素坐标（仅 4 次乘 + 4 次加）
@@ -350,13 +357,7 @@ fn sample_module_with_affine(
 }
 
 /// 在像素坐标处执行二值采样（3×3 均值）
-fn sample_module_binary_at(
-    pixels: &[u8],
-    img_width: i32,
-    img_height: i32,
-    px: f64,
-    py: f64,
-) -> u8 {
+fn sample_module_binary_at(pixels: &[u8], img_width: i32, img_height: i32, px: f64, py: f64) -> u8 {
     sample_pixel_region_mean(pixels, img_width, img_height, px, py, SAMPLE_RADIUS_BINARY)
 }
 
@@ -493,8 +494,7 @@ fn decode_gray_direct(
         }
         let remaining = bits_per_module as i32 - (8 - bit_pos as i32);
         if remaining > 0 && byte_idx + 1 < bytes.len() {
-            bytes[byte_idx + 1] |=
-                ((digit & mask) as u8) >> (8 - bit_pos);
+            bytes[byte_idx + 1] |= ((digit & mask) as u8) >> (8 - bit_pos);
         }
     }
 
@@ -564,14 +564,9 @@ mod tests {
 
         for levels in [2u32, 4, 8, 16] {
             let config = crate::common::types::GrayEncodingConfig::new(levels).unwrap();
-            let (gray_values, original_len) =
-                crate::encoder::render::encode_gray_n(&data, &config);
+            let (gray_values, original_len) = crate::encoder::render::encode_gray_n(&data, &config);
             let decoded = decode_gray_n(&gray_values, levels, &config.thresholds, original_len);
-            assert_eq!(
-                decoded, data,
-                "levels={}: decoded mismatch",
-                levels
-            );
+            assert_eq!(decoded, data, "levels={}: decoded mismatch", levels);
         }
     }
 
@@ -593,8 +588,7 @@ mod tests {
             }
             let remaining = bits_per_module as i32 - (8 - bit_pos as i32);
             if remaining > 0 && byte_idx + 1 < data.len() {
-                digit |= ((data[byte_idx + 1] as u32) & ((1u32 << remaining) - 1))
-                    << (8 - bit_pos);
+                digit |= ((data[byte_idx + 1] as u32) & ((1u32 << remaining) - 1)) << (8 - bit_pos);
             }
             gray_values.push(gray_table[(digit & mask) as usize]);
         }

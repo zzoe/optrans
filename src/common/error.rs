@@ -29,10 +29,7 @@ pub enum OptransError {
     RsDecode(String),
 
     /// SHA-256 校验和不匹配
-    ChecksumMismatch {
-        expected: String,
-        actual: String,
-    },
+    ChecksumMismatch { expected: String, actual: String },
 
     /// 传输未完成（缺少某些块）
     IncompleteTransfer { missing: Vec<u32> },
@@ -45,6 +42,12 @@ pub enum OptransError {
 
     /// 接收超时
     Timeout,
+
+    /// 传输阶段超时（带上下文，0.29）
+    TransferTimeout(String),
+
+    /// 接收端最终文件哈希不匹配（0.29）
+    HashMismatch(String),
 
     /// 无效参数
     InvalidArgument(String),
@@ -73,6 +76,8 @@ impl fmt::Display for OptransError {
             }
             OptransError::NoFrameFound => write!(f, "未在截屏中找到有效帧"),
             OptransError::Timeout => write!(f, "接收超时"),
+            OptransError::TransferTimeout(msg) => write!(f, "传输超时: {}", msg),
+            OptransError::HashMismatch(msg) => write!(f, "文件校验失败: {}", msg),
             OptransError::InvalidArgument(msg) => write!(f, "无效参数: {}", msg),
             OptransError::WindowCreation(msg) => write!(f, "窗口创建失败: {}", msg),
         }

@@ -52,7 +52,8 @@ fn is_near_uniform(pixels: &[u8]) -> bool {
     let mut max_lum = 0u32;
     for chunk in pixels.chunks(400) {
         if chunk.len() >= 3 {
-            let lum = (chunk[0] as u32 * 299 + chunk[1] as u32 * 587 + chunk[2] as u32 * 114) / 1000;
+            let lum =
+                (chunk[0] as u32 * 299 + chunk[1] as u32 * 587 + chunk[2] as u32 * 114) / 1000;
             min_lum = min_lum.min(lum);
             max_lum = max_lum.max(lum);
             if max_lum - min_lum > 16 {
@@ -84,7 +85,9 @@ fn cgimage_to_topdown(img: ffi::CGImageRef) -> OptransResult<(Vec<u8>, i32, i32)
 
     let cs = unsafe { ffi::CGColorSpaceCreateDeviceRGB() };
     if cs.is_null() {
-        return Err(OptransError::Platform("CGColorSpaceCreateDeviceRGB 失败".to_string()));
+        return Err(OptransError::Platform(
+            "CGColorSpaceCreateDeviceRGB 失败".to_string(),
+        ));
     }
     let ctx = unsafe {
         ffi::CGBitmapContextCreate(
@@ -99,7 +102,9 @@ fn cgimage_to_topdown(img: ffi::CGImageRef) -> OptransResult<(Vec<u8>, i32, i32)
     };
     if ctx.is_null() {
         unsafe { ffi::CGColorSpaceRelease(cs) };
-        return Err(OptransError::Platform("CGBitmapContextCreate 失败".to_string()));
+        return Err(OptransError::Platform(
+            "CGBitmapContextCreate 失败".to_string(),
+        ));
     }
 
     unsafe {
@@ -107,7 +112,10 @@ fn cgimage_to_topdown(img: ffi::CGImageRef) -> OptransResult<(Vec<u8>, i32, i32)
             ctx,
             ffi::CGRect {
                 origin: ffi::CGPoint { x: 0.0, y: 0.0 },
-                size: ffi::CGSize { width: w as f64, height: h as f64 },
+                size: ffi::CGSize {
+                    width: w as f64,
+                    height: h as f64,
+                },
             },
             img,
         );
@@ -164,7 +172,9 @@ fn cgimage_crop_topdown(
         )
     };
     if sub_ptr.is_null() {
-        return Err(OptransError::Platform("CGImageCreateWithImageInRect 失败".to_string()));
+        return Err(OptransError::Platform(
+            "CGImageCreateWithImageInRect 失败".to_string(),
+        ));
     }
     let sub = ImageGuard(sub_ptr);
 
@@ -173,7 +183,9 @@ fn cgimage_crop_topdown(
 
     let cs = unsafe { ffi::CGColorSpaceCreateDeviceRGB() };
     if cs.is_null() {
-        return Err(OptransError::Platform("CGColorSpaceCreateDeviceRGB 失败".to_string()));
+        return Err(OptransError::Platform(
+            "CGColorSpaceCreateDeviceRGB 失败".to_string(),
+        ));
     }
     let ctx = unsafe {
         ffi::CGBitmapContextCreate(
@@ -188,7 +200,9 @@ fn cgimage_crop_topdown(
     };
     if ctx.is_null() {
         unsafe { ffi::CGColorSpaceRelease(cs) };
-        return Err(OptransError::Platform("CGBitmapContextCreate 失败".to_string()));
+        return Err(OptransError::Platform(
+            "CGBitmapContextCreate 失败".to_string(),
+        ));
     }
 
     unsafe {
@@ -299,7 +313,10 @@ pub fn capture_virtual_desktop() -> OptransResult<(Vec<u8>, i32, i32)> {
         .map(|d| unsafe { ffi::CGDisplayBounds(*d) })
         .collect();
 
-    let min_x_pt = bounds.iter().map(|b| b.origin.x).fold(f64::INFINITY, f64::min);
+    let min_x_pt = bounds
+        .iter()
+        .map(|b| b.origin.x)
+        .fold(f64::INFINITY, f64::min);
     let top_pt = bounds
         .iter()
         .map(|b| b.origin.y + b.size.height)
@@ -309,7 +326,10 @@ pub fn capture_virtual_desktop() -> OptransResult<(Vec<u8>, i32, i32)> {
     for (display, b) in displays.iter().zip(&bounds) {
         let img_ptr = unsafe { ffi::CGDisplayCreateImage(*display) };
         if img_ptr.is_null() {
-            warn!("显示器 {} 截屏失败（CGDisplayCreateImage 返回空），跳过", display);
+            warn!(
+                "显示器 {} 截屏失败（CGDisplayCreateImage 返回空），跳过",
+                display
+            );
             continue;
         }
         let w = unsafe { ffi::CGImageGetWidth(img_ptr) };
@@ -322,8 +342,16 @@ pub fn capture_virtual_desktop() -> OptransResult<(Vec<u8>, i32, i32)> {
         let scale_x = w as f64 / b.size.width.max(1.0);
         let scale_y = h as f64 / b.size.height.max(1.0);
         let off_x = ((b.origin.x - min_x_pt) * scale_x).round().max(0.0) as usize;
-        let off_y = ((top_pt - (b.origin.y + b.size.height)) * scale_y).round().max(0.0) as usize;
-        placed.push(Placed { img: ImageGuard(img_ptr), w, h, off_x, off_y });
+        let off_y = ((top_pt - (b.origin.y + b.size.height)) * scale_y)
+            .round()
+            .max(0.0) as usize;
+        placed.push(Placed {
+            img: ImageGuard(img_ptr),
+            w,
+            h,
+            off_x,
+            off_y,
+        });
     }
 
     if placed.is_empty() {
@@ -357,7 +385,9 @@ pub fn capture_virtual_desktop() -> OptransResult<(Vec<u8>, i32, i32)> {
     };
     if ctx.is_null() {
         unsafe { ffi::CGColorSpaceRelease(cs) };
-        return Err(OptransError::Platform("虚拟桌面 CGBitmapContextCreate 失败".to_string()));
+        return Err(OptransError::Platform(
+            "虚拟桌面 CGBitmapContextCreate 失败".to_string(),
+        ));
     }
 
     unsafe {

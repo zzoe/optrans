@@ -14,9 +14,7 @@ use log::{debug, info};
 
 use crate::common::error::{OptransError, OptransResult};
 use crate::common::fec::{FecDecoder, group_block_index_versioned, group_members_versioned};
-use crate::common::types::{
-    DecodedFrame, FrameType, IngestResult, MetaPayload,
-};
+use crate::common::types::{DecodedFrame, FrameType, IngestResult, MetaPayload};
 use crate::decoder::decode::parse_meta_payload;
 
 /// 帧收集器：幂等摄入、分类存储、FEC 恢复
@@ -73,11 +71,10 @@ impl FrameCollector {
                                 "数据帧载荷不足，无法提取 block_index".to_string(),
                             ));
                         }
-                        let block_index = u32::from_le_bytes(
-                            frame.payload[..4].try_into().map_err(|_| {
+                        let block_index =
+                            u32::from_le_bytes(frame.payload[..4].try_into().map_err(|_| {
                                 OptransError::FrameDecode("block_index 解析失败".to_string())
-                            })?,
-                        );
+                            })?);
                         self.commit_blocks(vec![(block_index, frame.payload[4..].to_vec())])
                     }
                 }
@@ -163,7 +160,12 @@ impl FrameCollector {
                 // 返回 Some(空) 让调用方丢弃本帧（不回退单块，避免毒化）
                 return Some(Vec::new());
             }
-            let block_index = u32::from_le_bytes([payload[offset], payload[offset + 1], payload[offset + 2], payload[offset + 3]]);
+            let block_index = u32::from_le_bytes([
+                payload[offset],
+                payload[offset + 1],
+                payload[offset + 2],
+                payload[offset + 3],
+            ]);
             let data_len = u32::from_le_bytes([
                 payload[offset + 4],
                 payload[offset + 5],
@@ -376,9 +378,9 @@ impl FrameCollector {
     ///
     /// 与发送端用同一规则派生，保证反馈报文的 session_id 两端一致。
     pub fn session_id(&self) -> Option<u32> {
-        self.meta.as_ref().map(|m| {
-            u32::from_le_bytes([m.sha256[0], m.sha256[1], m.sha256[2], m.sha256[3]])
-        })
+        self.meta
+            .as_ref()
+            .map(|m| u32::from_le_bytes([m.sha256[0], m.sha256[1], m.sha256[2], m.sha256[3]]))
     }
 
     /// 各 FEC 组当前缺口（闭环反馈的数据源）
@@ -710,8 +712,11 @@ mod tests {
             (1, &block_data[1]),
             (3, &block_data[3]),
         ] {
-            c.ingest(data_frame(seq, multi_payload(&[(idx as u32, data.as_slice())])))
-                .unwrap();
+            c.ingest(data_frame(
+                seq,
+                multi_payload(&[(idx as u32, data.as_slice())]),
+            ))
+            .unwrap();
             seq += 1;
         }
 

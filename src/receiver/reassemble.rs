@@ -50,9 +50,7 @@ impl FileAssembler {
                     missing.push(i);
                 }
             }
-            return Err(OptransError::IncompleteTransfer {
-                missing,
-            });
+            return Err(OptransError::IncompleteTransfer { missing });
         }
 
         // 按索引排序拼接
@@ -98,11 +96,7 @@ impl FileAssembler {
     pub fn finalize_to_file(self, output_path: &Path) -> OptransResult<()> {
         let data = self.finalize()?;
         fs::write(output_path, &data)?;
-        debug!(
-            "文件已写入: {:?} ({} bytes)",
-            output_path,
-            data.len()
-        );
+        debug!("文件已写入: {:?} ({} bytes)", output_path, data.len());
         Ok(())
     }
 }
@@ -152,7 +146,9 @@ mod tests {
         let mut asm = FileAssembler::new(meta);
         asm.add_block(0, block0);
         asm.add_block(1, block1);
-        let out = asm.finalize().expect("补零末块必须按 file_size 截断后通过 SHA");
+        let out = asm
+            .finalize()
+            .expect("补零末块必须按 file_size 截断后通过 SHA");
         assert_eq!(out, content.to_vec());
     }
 

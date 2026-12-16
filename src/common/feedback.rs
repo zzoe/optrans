@@ -93,10 +93,7 @@ pub enum FeedbackMsg {
         missing: Vec<u8>,
     },
     /// 传输结果
-    Done {
-        session_id: u32,
-        result: DoneResult,
-    },
+    Done { session_id: u32, result: DoneResult },
     /// 能力握手
     Hello {
         version: u8,
@@ -105,10 +102,7 @@ pub enum FeedbackMsg {
         rtt_ms: u16,
     },
     /// 速率建议
-    Rate {
-        epoch: u8,
-        interval_ms: u16,
-    },
+    Rate { epoch: u8, interval_ms: u16 },
 }
 
 impl FeedbackMsg {
@@ -249,9 +243,8 @@ impl FeedbackMsg {
                     });
                 }
                 // 缺失块位图（u16 长度前缀）
-                let bm_len = u16::from_le_bytes(
-                    payload[need..need + 2].try_into().unwrap(),
-                ) as usize;
+                let bm_len =
+                    u16::from_le_bytes(payload[need..need + 2].try_into().unwrap()) as usize;
                 let bm_start = need + 2;
                 if payload.len() != bm_start + bm_len {
                     return Err(OptransError::InvalidArgument(format!(

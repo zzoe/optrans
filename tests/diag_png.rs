@@ -1,8 +1,10 @@
 //! 离线诊断：加载真实全屏截图 1.png，跑接收端定位+解码管线，输出每步诊断。
 
-use optrans::decoder::decode::{decode_format_info, decode_format_info_with_geometry, decode_frame};
-use optrans::decoder::locate::locate_frame_all_with_diag;
 use optrans::common::types::EncodingMode;
+use optrans::decoder::decode::{
+    decode_format_info, decode_format_info_with_geometry, decode_frame,
+};
+use optrans::decoder::locate::locate_frame_all_with_diag;
 
 /// 加载 PNG 为 RGBA 像素缓冲区。
 ///
@@ -50,7 +52,10 @@ fn dump_runs_h(pixels: &[u8], w: i32, y: i32, x0: i32, x1: i32) {
     let mut len = 0i32;
     for x in x0..x1 {
         let idx = (y as usize * w as usize + x as usize) * 4;
-        let lum = (pixels[idx] as u32 * 299 + pixels[idx + 1] as u32 * 587 + pixels[idx + 2] as u32 * 114) / 1000;
+        let lum = (pixels[idx] as u32 * 299
+            + pixels[idx + 1] as u32 * 587
+            + pixels[idx + 2] as u32 * 114)
+            / 1000;
         let bit = if lum < 128 { 1u8 } else { 0u8 };
         if bit == prev {
             len += 1;
@@ -61,7 +66,10 @@ fn dump_runs_h(pixels: &[u8], w: i32, y: i32, x0: i32, x1: i32) {
         }
     }
     runs.push((prev, len));
-    let s: Vec<String> = runs.iter().map(|(b, l)| format!("{}{}", if *b == 1 { 'B' } else { 'W' }, l)).collect();
+    let s: Vec<String> = runs
+        .iter()
+        .map(|(b, l)| format!("{}{}", if *b == 1 { 'B' } else { 'W' }, l))
+        .collect();
     eprintln!("[runs] y={}: {}", y, s.join(" "));
 }
 
@@ -72,7 +80,10 @@ fn dump_runs_v(pixels: &[u8], w: i32, x: i32, y0: i32, y1: i32) {
     let mut len = 0i32;
     for y in y0..y1 {
         let idx = (y as usize * w as usize + x as usize) * 4;
-        let lum = (pixels[idx] as u32 * 299 + pixels[idx + 1] as u32 * 587 + pixels[idx + 2] as u32 * 114) / 1000;
+        let lum = (pixels[idx] as u32 * 299
+            + pixels[idx + 1] as u32 * 587
+            + pixels[idx + 2] as u32 * 114)
+            / 1000;
         let bit = if lum < 128 { 1u8 } else { 0u8 };
         if bit == prev {
             len += 1;
@@ -83,7 +94,10 @@ fn dump_runs_v(pixels: &[u8], w: i32, x: i32, y0: i32, y1: i32) {
         }
     }
     runs.push((prev, len));
-    let s: Vec<String> = runs.iter().map(|(b, l)| format!("{}{}", if *b == 1 { 'B' } else { 'W' }, l)).collect();
+    let s: Vec<String> = runs
+        .iter()
+        .map(|(b, l)| format!("{}{}", if *b == 1 { 'B' } else { 'W' }, l))
+        .collect();
     eprintln!("[runv] x={}: {}", x, s.join(" "));
 }
 
@@ -106,7 +120,10 @@ fn diag_ascii_map() {
         let mut x = 0;
         while x < w {
             let idx = (y as usize * w as usize + x as usize) * 4;
-            let lum = (pixels[idx] as u32 * 299 + pixels[idx + 1] as u32 * 587 + pixels[idx + 2] as u32 * 114) / 1000;
+            let lum = (pixels[idx] as u32 * 299
+                + pixels[idx + 1] as u32 * 587
+                + pixels[idx + 2] as u32 * 114)
+                / 1000;
             line.push(if lum < 128 { '#' } else { '.' });
             x += block;
         }
@@ -127,7 +144,10 @@ fn diag_texture_map() {
         Some(v) => v,
         None => return,
     };
-    eprintln!("[tex] {}x{} 每格=64px 字符=黑像素占比(0:' ' 1-24:'.' 25-49:':' 50-74:'+' 75-99:'*' 100:'#')", w, h);
+    eprintln!(
+        "[tex] {}x{} 每格=64px 字符=黑像素占比(0:' ' 1-24:'.' 25-49:':' 50-74:'+' 75-99:'*' 100:'#')",
+        w, h
+    );
     let block = 64;
     let mut y = 0;
     while y < h {
@@ -141,8 +161,13 @@ fn diag_texture_map() {
                 let mut xx = x;
                 while xx < (x + block).min(w) {
                     let idx = (yy as usize * w as usize + xx as usize) * 4;
-                    let lum = (pixels[idx] as u32 * 299 + pixels[idx + 1] as u32 * 587 + pixels[idx + 2] as u32 * 114) / 1000;
-                    if lum < 128 { black += 1; }
+                    let lum = (pixels[idx] as u32 * 299
+                        + pixels[idx + 1] as u32 * 587
+                        + pixels[idx + 2] as u32 * 114)
+                        / 1000;
+                    if lum < 128 {
+                        black += 1;
+                    }
                     total += 1;
                     xx += 4;
                 }
@@ -208,25 +233,45 @@ fn diag_real_screenshot() {
     for (i, (loc, diag)) in cands.iter().enumerate().take(8) {
         eprintln!(
             "[diag] cand{}: tl=({:.1},{:.1}) tr=({:.1},{:.1}) bl=({:.1},{:.1}) ms={:.2} modules={}x{} found={} verified={}",
-            i, loc.tl.center_x, loc.tl.center_y, loc.tr.center_x, loc.tr.center_y,
-            loc.bl.center_x, loc.bl.center_y, loc.tl.module_size, loc.modules_w, loc.modules_h,
-            diag.candidates_found, diag.candidates_verified
+            i,
+            loc.tl.center_x,
+            loc.tl.center_y,
+            loc.tr.center_x,
+            loc.tr.center_y,
+            loc.bl.center_x,
+            loc.bl.center_y,
+            loc.tl.module_size,
+            loc.modules_w,
+            loc.modules_h,
+            diag.candidates_found,
+            diag.candidates_verified
         );
         match decode_format_info_with_geometry(&pixels, w, h, loc) {
             Some((info, refined)) => {
                 eprintln!(
                     "[diag]   几何精修通过: {}x{} → {}x{} fmt: type={:?} seq={} block={} total={} payload_bytes={}",
-                    loc.modules_w, loc.modules_h, refined.modules_w, refined.modules_h,
-                    info.frame_type, info.frame_sequence, info.block_index,
-                    info.total_blocks, info.payload_bytes
+                    loc.modules_w,
+                    loc.modules_h,
+                    refined.modules_w,
+                    refined.modules_h,
+                    info.frame_type,
+                    info.frame_sequence,
+                    info.block_index,
+                    info.total_blocks,
+                    info.payload_bytes
                 );
                 match decode_frame(&pixels, w, h, &refined, &EncodingMode::Auto) {
                     Ok(f) => eprintln!("[diag]   payload 解码成功 len={}", f.payload.len()),
                     Err(e) => eprintln!("[diag]   payload 解码失败: {}", e),
                 }
             }
-            None => eprintln!("[diag]   fmt+几何精修均失败（原始: {}）",
-                decode_format_info(&pixels, w, h, loc).err().map(|e| e.to_string()).unwrap_or_default()),
+            None => eprintln!(
+                "[diag]   fmt+几何精修均失败（原始: {}）",
+                decode_format_info(&pixels, w, h, loc)
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default()
+            ),
         }
     }
 }

@@ -4,9 +4,7 @@
 //! 每帧包含格式信息（FormatInfo）和 RS 编码后的载荷数据。
 
 use crate::common::error::{OptransError, OptransResult};
-use crate::common::types::{
-    BlockData, FormatInfo, FrameType, MetaPayload,
-};
+use crate::common::types::{BlockData, FormatInfo, FrameType, MetaPayload};
 use crate::encoder::reed_solomon::RsEncoder;
 
 /// 最大文件名长度（UTF-8 字节）
@@ -96,13 +94,7 @@ impl Frame {
         payload.extend_from_slice(&block.data);
 
         let pb = validate_payload_len(payload.len())?;
-        let info = FormatInfo::new_data(
-            seq,
-            block.index,
-            total_blocks,
-            pb,
-            encoding_mode_bit,
-        );
+        let info = FormatInfo::new_data(seq, block.index, total_blocks, pb, encoding_mode_bit);
 
         let encoder = RsEncoder::new();
         let encoded_payload = encoder.encode(&payload)?;
@@ -124,9 +116,7 @@ impl Frame {
         total_blocks: u32,
         encoding_mode_bit: u8,
     ) -> OptransResult<Frame> {
-        let payload_len: usize = 2 + blocks.iter()
-            .map(|b| 4 + 4 + b.data.len())
-            .sum::<usize>();
+        let payload_len: usize = 2 + blocks.iter().map(|b| 4 + 4 + b.data.len()).sum::<usize>();
 
         let mut payload = Vec::with_capacity(payload_len);
         let count = blocks.len() as u16;
@@ -141,15 +131,15 @@ impl Frame {
 
         let first_index = blocks.first().map(|b| b.index).unwrap_or(0);
         let pb = validate_payload_len(payload.len())?;
-        let info = FormatInfo::new_data(
-            seq, first_index, total_blocks,
-            pb, encoding_mode_bit,
-        );
+        let info = FormatInfo::new_data(seq, first_index, total_blocks, pb, encoding_mode_bit);
 
         let encoder = RsEncoder::new();
         let encoded_payload = encoder.encode(&payload)?;
 
-        Ok(Frame { format_info: info, encoded_payload })
+        Ok(Frame {
+            format_info: info,
+            encoded_payload,
+        })
     }
 
     /// 构建 EOT（传输结束）帧
@@ -278,7 +268,10 @@ mod tests {
     fn test_new_data_merged_large_block_preserves_len() {
         // Regression: block.data.len() > u16::MAX (65535) must not be truncated.
         let big_data = vec![0xCDu8; 70000]; // > 65535
-        let block = BlockData { index: 0, data: big_data.clone() };
+        let block = BlockData {
+            index: 0,
+            data: big_data.clone(),
+        };
         let blocks: Vec<&BlockData> = vec![&block];
         let frame = Frame::new_data_merged(&blocks, 1, 1, 1).unwrap();
         let decoded = crate::decoder::reed_solomon::rs_decode_data(&frame.encoded_payload).unwrap();
