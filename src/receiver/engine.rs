@@ -162,6 +162,8 @@ fn run_aggregator(
     feedback: Option<crate::platform::feedback_channel::FeedbackConfig>,
     quality: Arc<LinkQuality>,
 ) -> OptransResult<()> {
+    use std::time::{Duration, Instant};
+
     let mut collector = FrameCollector::new();
 
     // 带外反馈：构造 reporter（session_id 在第一份 REPORT 时从 meta 派生）
@@ -170,11 +172,31 @@ fn run_aggregator(
     let fb_config = feedback.clone();
     // 帧驱动周期：每 N 个新帧上报一次
     let mut frames_since_report: usize = 0;
+    // 空闲心跳：无新帧也周期性回报当前缺口。
+    // 发送端在「确认后才开始传输」阶段只认 REPORT 序号变化，
+    // 锁定报文丢失或发送端重启时靠它自愈；传输中也能让发送端及时拿到缺口。
+    let mut last_report_at = Instant::now();
     // 损坏帧计数：逐帧 warn 会刷屏，改为首次 + 每 50 帧提示一次
     let mut invalid_frames: u64 = 0;
 
     loop {
-        match rx.recv() {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            // 200ms 无新帧：若已有会话且超过心跳间隔，补发一份缺口快照
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if reporter_opt.is_some()
+                    && fb_config.is_some()
+                    && last_report_at.elapsed() >= Duration::from_millis(1000)
+                {
+                    if let Some(r) = reporter_opt.as_mut() {
+                        let (ok, tot) = quality.window();
+                        if let Err(e) = r.report(&collector, ok, tot) {
+                            warn!("空闲心跳 REPORT 失败: {}", e);
+                        }
+                    }
+                    last_report_at = Instant::now();
+                }
+                continue;
+            }
             Ok(frame) => {
                 match collector.ingest(frame) {
                     Ok(IngestResult::NewMeta(meta)) => {
@@ -201,7 +223,9 @@ fn run_aggregator(
                             // 收到后停止循环重发 meta，开始发数据帧。
                             if let Some(r) = reporter_opt.as_mut() {
                                 let (ok, tot) = quality.window();
-                                match r.report(&collector, ok, tot) {
+                                // 锁定报文重复写一份：剪贴板载体偶发丢写，
+                                // 首份丢失会让发送端一直停在「重发 meta」阶段
+                                match r.report_repeated(&collector, ok, tot, 2) {
                                     Ok(()) => info!(
                                         "已回报锁定（report_seq={}），等待发送端开始发送数据",
                                         r.report_seq()
@@ -282,10 +306,11 @@ fn run_aggregator(
                             }
                         }
                         frames_since_report = 0;
+                        last_report_at = Instant::now();
                     }
                 }
             }
-            Err(mpsc::RecvError) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 warn!("sender 通道关闭，flush 缓冲区...");
                 if collector.meta().is_none() {
                     return Err(OptransError::FrameDecode(
@@ -311,7 +336,9 @@ fn wait_and_finalize(
     quality: Arc<LinkQuality>,
 ) -> OptransResult<()> {
     use std::time::{Duration, Instant};
-    let deadline = Instant::now() + Duration::from_millis(cfg.wait_timeout_ms);
+    // 无进展超时：只要有新块/新分片到达就顺延，适配发送端「循环发送直到 DONE」，
+    // 避免大文件下一轮传输时间超过固定窗口被误判失败。
+    let mut deadline = Instant::now() + Duration::from_millis(cfg.wait_timeout_ms);
     let mut last_report = Instant::now();
     let mut last_progress_log = Instant::now();
     let mut retransmitted_blocks = 0usize;
@@ -391,6 +418,8 @@ fn wait_and_finalize(
                 match collector.ingest(frame) {
                     Ok(IngestResult::NewBlock(idx)) => {
                         retransmitted_blocks += 1;
+                        // 有进展：顺延无进展超时
+                        deadline = Instant::now() + Duration::from_millis(cfg.wait_timeout_ms);
                         debug!(
                             "重传数据块 #{} 已收到（累计 {} 块）",
                             idx, retransmitted_blocks
@@ -398,6 +427,8 @@ fn wait_and_finalize(
                     }
                     Ok(IngestResult::NewParity(g, p)) => {
                         retransmitted_parity += 1;
+                        // 有进展：顺延无进展超时
+                        deadline = Instant::now() + Duration::from_millis(cfg.wait_timeout_ms);
                         debug!(
                             "重传校验分片 组={} 序号={} 已收到（累计 {} 片）",
                             g, p, retransmitted_parity
@@ -999,10 +1030,11 @@ fn run_capture_loop(
                     fmt_fail_streak = 0;
                     match scan_frame() {
                         Ok((sp, sw, sh, cands, is_virtual)) => {
+                            // 与首次锁定一致：用几何精修后的位置，避免小模块量化误差
+                            // 让重锁定后的 modules_w/modules_h 仍带 ±15 模块漂移。
                             let found = cands.iter().find_map(|(cand, _)| {
-                                decode_format_info(&sp, sw, sh, cand)
-                                    .ok()
-                                    .map(|_| cand.clone())
+                                decode_format_info_with_geometry(&sp, sw, sh, cand)
+                                    .map(|(_info, refined)| refined)
                             });
                             match found {
                                 Some(new_loc) => {

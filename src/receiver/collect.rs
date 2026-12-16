@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use log::{debug, info};
 
 use crate::common::error::{OptransError, OptransResult};
-use crate::common::fec::FecDecoder;
+use crate::common::fec::{FecDecoder, group_block_index_versioned, group_members_versioned};
 use crate::common::types::{
     DecodedFrame, FrameType, IngestResult, MetaPayload,
 };
@@ -229,16 +229,29 @@ impl FrameCollector {
         let shard_size = meta.fec_shard_size as usize;
         let num_groups = meta.fec_groups as usize;
         let total_blocks = meta.total_blocks as usize;
+        // 协议版本决定分组映射：v0 旧发送端用连续区间，v1+ 用交叉映射
+        let version = meta.protocol_version;
 
         let mut recovered_count = 0usize;
         let decoder = FecDecoder::with_params(k, m)?;
 
         for g in 0..num_groups {
-            let group_start = g * k;
-            let group_end = std::cmp::min(group_start + k, total_blocks);
+            // 按版本枚举组成员（与发送端编码顺序一致）
+            let members: Vec<u32> = group_members_versioned(
+                version,
+                g as u16,
+                num_groups as u32,
+                total_blocks as u32,
+                meta.fec_k as u32,
+            );
+            if members.is_empty() {
+                continue;
+            }
 
             // 检查该组是否已完整
-            let group_missing: Vec<u32> = (group_start as u32..group_end as u32)
+            let group_missing: Vec<u32> = members
+                .iter()
+                .copied()
                 .filter(|i| !self.data_blocks.contains_key(i))
                 .collect();
             if group_missing.is_empty() {
@@ -248,10 +261,8 @@ impl FrameCollector {
             // 先做可用性判断再构造分片：不够的组直接等下一个重传分片，
             // 否则每收到一个校验分片都要 clone 一整组数据分片（k × shard_size），
             // 而且旧实现用 return Err 会让一个缺口组挡住后面本可恢复的组。
-            let group_len = group_end - group_start;
-            let received_data = (group_start..group_end)
-                .filter(|i| self.data_blocks.contains_key(&(*i as u32)))
-                .count();
+            let group_len = members.len();
+            let received_data = group_len - group_missing.len();
             let received_parity = (0..m)
                 .filter(|p| self.parity_shards.contains_key(&(g as u16, *p as u16)))
                 .count();
@@ -271,10 +282,16 @@ impl FrameCollector {
             // 构造分片数组：前 k 个是数据分片，后 m 个是校验分片
             let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(k + m);
 
-            for i in 0..k {
-                let block_idx = group_start + i;
-                if block_idx < group_end {
-                    if let Some(data) = self.data_blocks.get(&(block_idx as u32)) {
+            for p in 0..k {
+                let block_idx = group_block_index_versioned(
+                    version,
+                    g as u16,
+                    p as u16,
+                    num_groups as u32,
+                    meta.fec_k as u32,
+                );
+                if block_idx < total_blocks as u32 {
+                    if let Some(data) = self.data_blocks.get(&block_idx) {
                         // 数据分片需补零到 shard_size
                         let mut shard = data.clone();
                         shard.resize(shard_size, 0u8);
@@ -318,13 +335,19 @@ impl FrameCollector {
             };
 
             // 填入恢复的数据分片（仅填缺失的，已存在的不覆盖）
-            for i in 0..k {
-                let block_idx = group_start + i;
-                if block_idx < group_end && !self.data_blocks.contains_key(&(block_idx as u32)) {
+            for (p, shard) in recovered.iter().enumerate() {
+                let block_idx = group_block_index_versioned(
+                    version,
+                    g as u16,
+                    p as u16,
+                    num_groups as u32,
+                    meta.fec_k as u32,
+                );
+                if block_idx < total_blocks as u32 && !self.data_blocks.contains_key(&block_idx) {
                     // 恢复的分片长度 = shard_size，需要按实际块长度截断
                     // 但我们不知道实际块长度，所以保留 shard_size
                     // 重组文件时会按 file_size 截断，不影响正确性
-                    self.data_blocks.insert(block_idx as u32, recovered[i].clone());
+                    self.data_blocks.insert(block_idx, shard.clone());
                     recovered_count += 1;
                 }
             }
@@ -401,18 +424,26 @@ impl FrameCollector {
             Some(m) if m.fec_enabled() => m,
             _ => return Vec::new(),
         };
-        let k = meta.fec_k as usize;
         let m = meta.fec_m as usize;
         let num_groups = meta.fec_groups as usize;
         let total_blocks = meta.total_blocks as usize;
 
         let mut result = Vec::new();
         for g in 0..num_groups {
-            let group_start = g * k;
-            let group_end = std::cmp::min(group_start + k, total_blocks);
-            let group_len = group_end - group_start;
-            let received_data = (group_start..group_end)
-                .filter(|i| self.data_blocks.contains_key(&(*i as u32)))
+            let members: Vec<u32> = group_members_versioned(
+                meta.protocol_version,
+                g as u16,
+                num_groups as u32,
+                total_blocks as u32,
+                meta.fec_k as u32,
+            );
+            let group_len = members.len();
+            if group_len == 0 {
+                continue;
+            }
+            let received_data = members
+                .iter()
+                .filter(|i| self.data_blocks.contains_key(i))
                 .count();
             let received_parity = (0..m)
                 .filter(|p| self.parity_shards.contains_key(&(g as u16, *p as u16)))
@@ -590,5 +621,113 @@ mod tests {
         assert!(matches!(r1, IngestResult::NewMeta(_)));
         let r2 = c.ingest(meta_frame(3)).unwrap();
         assert!(matches!(r2, IngestResult::Duplicate));
+    }
+
+    /// 构造启用 FEC 的 meta 载荷
+    fn fec_meta_payload(
+        total_blocks: u32,
+        k: u16,
+        m: u16,
+        groups: u32,
+        shard_size: u32,
+    ) -> Vec<u8> {
+        let mut payload = Vec::new();
+        let name = b"a.bin";
+        payload.push(name.len() as u8);
+        payload.extend_from_slice(name);
+        payload.extend_from_slice(&0u64.to_le_bytes()); // file_size
+        payload.extend_from_slice(&[0u8; 32]); // sha256
+        payload.extend_from_slice(&total_blocks.to_le_bytes());
+        payload.extend_from_slice(&k.to_le_bytes());
+        payload.extend_from_slice(&m.to_le_bytes());
+        payload.extend_from_slice(&groups.to_le_bytes());
+        payload.extend_from_slice(&shard_size.to_le_bytes());
+        // 协议版本 1：交叉映射分组（与发送端 v1 一致）
+        payload.extend_from_slice(&1u16.to_le_bytes());
+        payload
+    }
+
+    /// 构造 FEC 校验帧（block_index 高 16 位 = 组号，低 16 位 = 分片序号）
+    fn parity_frame(seq: u16, group_idx: u16, parity_idx: u16, data: Vec<u8>) -> DecodedFrame {
+        DecodedFrame {
+            frame_type: FrameType::FecParity,
+            frame_sequence: seq,
+            block_index: ((group_idx as u32) << 16) | parity_idx as u32,
+            total_blocks: 0,
+            payload: data,
+            encoding_mode: EncodingMode::Binary,
+        }
+    }
+
+    #[test]
+    fn test_fec_recover_interleaved_groups() {
+        use crate::common::fec::{FecEncoder, group_to_block};
+
+        // N=5、k=3、m=2 → G=2；交叉分组成员：组 0={0,2,4}，组 1={1,3}
+        let k = 3usize;
+        let m = 2usize;
+        let groups = 2u32;
+        let shard_size = 4usize;
+        let block_data: Vec<Vec<u8>> = [b"aaaa", b"bbbb", b"cccc", b"dddd", b"eeee"]
+            .iter()
+            .map(|d| d.to_vec())
+            .collect();
+
+        // 按发送端同样的交叉映射组装分片并编码
+        let encoder = FecEncoder::with_params(k, m).unwrap();
+        let mut parity: Vec<Vec<Vec<u8>>> = Vec::new();
+        for g in 0..groups {
+            let mut shards: Vec<Vec<u8>> = Vec::new();
+            for p in 0..k as u32 {
+                let idx = group_to_block(g as u16, p as u16, groups);
+                let mut s = if (idx as usize) < block_data.len() {
+                    block_data[idx as usize].clone()
+                } else {
+                    vec![0u8; shard_size]
+                };
+                s.resize(shard_size, 0);
+                shards.push(s);
+            }
+            parity.push(encoder.encode(&shards).unwrap());
+        }
+
+        let mut c = FrameCollector::new();
+        c.ingest(DecodedFrame {
+            frame_type: FrameType::Meta,
+            frame_sequence: 0,
+            block_index: 0,
+            total_blocks: 5,
+            payload: fec_meta_payload(5, k as u16, m as u16, groups, shard_size as u32),
+            encoding_mode: EncodingMode::Binary,
+        })
+        .unwrap();
+
+        // 收到组 0 的数据块 0、4；组 1 的数据块 1、3 全收到
+        let mut seq = 1u16;
+        for (idx, data) in [
+            (0usize, &block_data[0]),
+            (4, &block_data[4]),
+            (1, &block_data[1]),
+            (3, &block_data[3]),
+        ] {
+            c.ingest(data_frame(seq, multi_payload(&[(idx as u32, data.as_slice())])))
+                .unwrap();
+            seq += 1;
+        }
+
+        // 此时只有组 0 缺 1 块（块 2），组 1 已完整
+        assert_eq!(c.missing_blocks(), vec![2]);
+        assert_eq!(c.group_deficits(), vec![(0u16, 1u8)]);
+
+        // 收到组 0 的两个校验分片后恢复块 2
+        for (p, shard) in parity[0].iter().enumerate() {
+            c.ingest(parity_frame(seq, 0, p as u16, shard.clone()))
+                .unwrap();
+            seq += 1;
+        }
+
+        assert_eq!(c.try_fec_recover().unwrap(), 1);
+        assert!(c.is_complete());
+        assert_eq!(c.take_blocks()[&2], b"cccc".to_vec());
     }
 }

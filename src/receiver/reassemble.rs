@@ -135,6 +135,7 @@ mod tests {
             fec_m: 64,
             fec_groups: 1,
             fec_shard_size: 8,
+            protocol_version: 0,
         }
     }
 

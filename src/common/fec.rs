@@ -19,6 +19,32 @@ use crate::common::constants::{FEC_DATA_SHARDS, FEC_PARITY_SHARDS};
 use crate::common::error::{OptransError, OptransResult};
 use reed_solomon::{Decoder, Encoder};
 
+/// FEC 参数（发送端可配置；接收端以元数据里的 fec_k/fec_m 为准）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FecParams {
+    /// 每组数据分片数 k
+    pub k: usize,
+    /// 每组校验分片数 m
+    pub m: usize,
+}
+
+impl FecParams {
+    /// 校验并构造参数（k、m ≥ 1 且 k+m ≤ 255）
+    pub fn new(k: usize, m: usize) -> OptransResult<Self> {
+        validate_fec_params(k, m)?;
+        Ok(Self { k, m })
+    }
+}
+
+impl Default for FecParams {
+    fn default() -> Self {
+        Self {
+            k: FEC_DATA_SHARDS,
+            m: FEC_PARITY_SHARDS,
+        }
+    }
+}
+
 /// FEC 编码器：对一组等长数据分片生成校验分片
 pub struct FecEncoder {
     /// 复用 reed-solomon 编码器（ecc_len = m）
@@ -380,23 +406,95 @@ fn validate_fec_params(data_shards: usize, parity_shards: usize) -> OptransResul
     Ok(())
 }
 
-/// 计算给定数据块数需要的 FEC 组数
+/// 计算给定数据块数、每组 k 个数据分片时需要的 FEC 组数
 ///
 /// 每组最多 k 个数据分片，不足 k 的最后一组也算一组
-pub fn fec_group_count(total_blocks: usize) -> u32 {
-    let k = FEC_DATA_SHARDS;
-    ((total_blocks + k - 1) / k) as u32
+pub fn fec_group_count(total_blocks: usize, k: usize) -> u32 {
+    let k = k.max(1);
+    total_blocks.div_ceil(k) as u32
 }
 
-/// 计算数据块所属的 FEC 组号和组内索引
-pub fn block_to_group(block_index: u32) -> (u16, u16) {
-    let k = FEC_DATA_SHARDS as u32;
-    ((block_index / k) as u16, (block_index % k) as u16)
+/// 计算数据块所属的 FEC 组号和组内索引（交叉映射）
+///
+/// 组数 G = ceil(N/k)，块 i 属于组 `i % G`，组内位置 `i / G`。
+/// 与按连续区间分组相比，连续数据块被分散到各不同组：远程桌面连续丢帧
+/// （同一段帧在时间上相邻）时同一组只会损失零星几块，不会出现
+/// 「连续丢块集中击穿一组 parity」的情况。
+pub fn block_to_group(block_index: u32, num_groups: u32) -> (u16, u16) {
+    if num_groups == 0 {
+        return (0, 0);
+    }
+    (
+        (block_index % num_groups) as u16,
+        (block_index / num_groups) as u16,
+    )
 }
 
-/// 计算 FEC 组号和组内索引对应的数据块索引
-pub fn group_to_block(group_idx: u16, in_group_idx: u16) -> u32 {
-    (group_idx as u32) * (FEC_DATA_SHARDS as u32) + (in_group_idx as u32)
+/// 计算 FEC 组号和组内位置对应的数据块索引：`g + p*G`
+///
+/// 与 [`block_to_group`] 互逆（组内位置 p 必须小于该组实际成员数）。
+pub fn group_to_block(group_idx: u16, in_group_idx: u16, num_groups: u32) -> u32 {
+    group_idx as u32 + in_group_idx as u32 * num_groups.max(1)
+}
+
+/// 组 `g` 的数据块成员（升序：g, g+G, g+2G, ...，直到 total_blocks）
+///
+/// 交叉映射下各组成员数相差至多 1：前 `N % G` 组多一个成员。
+pub fn group_members(
+    group_idx: u16,
+    num_groups: u32,
+    total_blocks: u32,
+) -> impl Iterator<Item = u32> {
+    let g = group_idx as u64;
+    let step = num_groups.max(1) as u64;
+    (0u64..)
+        .map(move |p| g + p * step)
+        .take_while(move |&b| b < total_blocks as u64)
+        .map(|b| b as u32)
+}
+
+/// 采用交叉映射分组的元数据协议版本。
+///
+/// 协议版本 0（旧发送端）按连续区间分组：组 g = 块 [g*k, (g+1)*k)；
+/// 版本 ≥ 1 按交叉映射分组（[`group_members`]）。接收端据此选择映射，
+/// 保证新版接收端仍能正确恢复旧版发送端的数据。
+pub const FEC_GROUPING_INTERLEAVED_VERSION: u16 = 1;
+
+/// 按协议版本枚举某组的数据块成员
+///
+/// - `protocol_version == 0`：连续区间 `[g*k, min((g+1)*k, total))`
+/// - `protocol_version >= 1`：交叉映射 `g, g+G, g+2G, ...`
+pub fn group_members_versioned(
+    protocol_version: u16,
+    group_idx: u16,
+    num_groups: u32,
+    total_blocks: u32,
+    k: u32,
+) -> Vec<u32> {
+    if protocol_version >= FEC_GROUPING_INTERLEAVED_VERSION {
+        group_members(group_idx, num_groups, total_blocks).collect()
+    } else {
+        let start = group_idx as u32 * k.max(1);
+        let end = start.saturating_add(k.max(1)).min(total_blocks);
+        (start..end).collect()
+    }
+}
+
+/// 按协议版本计算组内第 `in_group_idx` 个分片对应的数据块索引
+///
+/// 与 [`group_members_versioned`] 严格配套：越界位置在调用方按零分片处理。
+pub fn group_block_index_versioned(
+    protocol_version: u16,
+    group_idx: u16,
+    in_group_idx: u16,
+    num_groups: u32,
+    k: u32,
+) -> u32 {
+    if protocol_version >= FEC_GROUPING_INTERLEAVED_VERSION {
+        group_to_block(group_idx, in_group_idx, num_groups)
+    } else {
+        group_idx as u32 * k.max(1) + in_group_idx as u32
+    }
 }
 
 #[cfg(test)]
@@ -617,19 +715,158 @@ mod tests {
     #[test]
     fn test_fec_group_helpers() {
         // group 计算辅助函数
-        assert_eq!(fec_group_count(0), 0);
-        assert_eq!(fec_group_count(1), 1);
-        assert_eq!(fec_group_count(128), 1);
-        assert_eq!(fec_group_count(129), 2);
-        assert_eq!(fec_group_count(256), 2);
+        let k = FEC_DATA_SHARDS;
+        assert_eq!(fec_group_count(0, k), 0);
+        assert_eq!(fec_group_count(1, k), 1);
+        assert_eq!(fec_group_count(128, k), 1);
+        assert_eq!(fec_group_count(129, k), 2);
+        assert_eq!(fec_group_count(256, k), 2);
 
-        assert_eq!(block_to_group(0), (0, 0));
-        assert_eq!(block_to_group(127), (0, 127));
-        assert_eq!(block_to_group(128), (1, 0));
-        assert_eq!(block_to_group(256), (2, 0));
+        // 交叉映射：N=300 → G=3，块 i 属于组 i%3、组内位置 i/3
+        let num_groups = fec_group_count(300, k);
+        assert_eq!(num_groups, 3);
+        assert_eq!(block_to_group(0, num_groups), (0, 0));
+        assert_eq!(block_to_group(1, num_groups), (1, 0));
+        assert_eq!(block_to_group(2, num_groups), (2, 0));
+        assert_eq!(block_to_group(3, num_groups), (0, 1));
+        assert_eq!(block_to_group(299, num_groups), (2, 99));
 
-        assert_eq!(group_to_block(0, 0), 0);
-        assert_eq!(group_to_block(1, 0), 128);
-        assert_eq!(group_to_block(2, 10), 266);
+        assert_eq!(group_to_block(0, 0, num_groups), 0);
+        assert_eq!(group_to_block(1, 0, num_groups), 1);
+        assert_eq!(group_to_block(2, 10, num_groups), 32);
+    }
+
+    #[test]
+    fn test_group_members_interleaved() {
+        // N 不整除 G：其余数决定前 N%G 组多一个成员，各组 ≤ k
+        let total_blocks = 257u32;
+        let num_groups = fec_group_count(total_blocks as usize, FEC_DATA_SHARDS);
+        assert_eq!(num_groups, 3);
+
+        let lens: Vec<usize> = (0..num_groups as u16)
+            .map(|g| group_members(g, num_groups, total_blocks).count())
+            .collect();
+        assert_eq!(lens, vec![86, 86, 85]);
+        assert_eq!(lens.iter().sum::<usize>(), total_blocks as usize);
+
+        // 成员枚举与 group_to_block 一致，且按 p 升序
+        let members: Vec<u32> = group_members(1, num_groups, total_blocks).collect();
+        assert_eq!(members[..3], [1, 4, 7]);
+        for (p, &b) in members.iter().enumerate() {
+            assert_eq!(b, group_to_block(1, p as u16, num_groups));
+            assert!(b < total_blocks);
+        }
+        // 每个成员都属于该组（互逆）
+        for &b in &members {
+            assert_eq!(block_to_group(b, num_groups).0, 1);
+        }
+    }
+
+    #[test]
+    fn test_continuous_loss_spread_across_groups() {
+        // 连续 16 个块丢失（模拟一次连续丢帧），交叉映射下应均匀分散：
+        // N=1024 → G=8，每组只损失 2 块，远小于每组发出的 parity 数（默认 16）；
+        // 若按连续区间分组，这 16 块会全部落在同一组。
+        let total_blocks = 1024u32;
+        let num_groups = fec_group_count(total_blocks as usize, FEC_DATA_SHARDS);
+        let mut per_group = vec![0usize; num_groups as usize];
+        for b in 0..16u32 {
+            per_group[block_to_group(b, num_groups).0 as usize] += 1;
+        }
+        assert!(
+            per_group.iter().all(|&n| n <= 2),
+            "连续丢块未被分散: {:?}",
+            per_group
+        );
+        assert_eq!(per_group.iter().sum::<usize>(), 16);
+        assert_eq!(per_group.iter().copied().max().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_group_mapping_versioned() {
+        // v0（旧发送端）：连续区间分组，组 g = [g*k, (g+1)*k)
+        let k = 3u32;
+        let total = 7u32; // G = ceil(7/3) = 3
+        let num_groups = fec_group_count(total as usize, k as usize);
+        assert_eq!(num_groups, 3);
+        assert_eq!(
+            group_members_versioned(0, 1, num_groups, total, k),
+            vec![3, 4, 5]
+        );
+        assert_eq!(
+            group_members_versioned(0, 2, num_groups, total, k),
+            vec![6]
+        );
+        for g in 0..num_groups as u16 {
+            for (p, &b) in group_members_versioned(0, g, num_groups, total, k)
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    group_block_index_versioned(0, g, p as u16, num_groups, k),
+                    b
+                );
+            }
+        }
+
+        // v1：交叉映射，成员与 group_members 一致
+        assert_eq!(
+            group_members_versioned(1, 0, num_groups, total, k),
+            vec![0, 3, 6]
+        );
+        assert_eq!(
+            group_members_versioned(1, 1, num_groups, total, k),
+            vec![1, 4]
+        );
+        assert_eq!(
+            group_block_index_versioned(1, 1, 1, num_groups, k),
+            4
+        );
+    }
+
+    #[test]
+    fn test_fec_burst_loss_roundtrip() {
+        // 端到端：编码后连续丢弃 m 个分片（模拟一次突发丢帧），仍应完整恢复
+        let k = 8;
+        let m = 4;
+        let shard_size = 64;
+        let encoder = FecEncoder::with_params(k, m).unwrap();
+        let data: Vec<Vec<u8>> = (0..k)
+            .map(|i| {
+                (0..shard_size)
+                    .map(|j| ((i * 17 + j * 5) % 256) as u8)
+                    .collect()
+            })
+            .collect();
+        let parity = encoder.encode(&data).unwrap();
+
+        let mut shards: Vec<Option<Vec<u8>>> = data.iter().cloned().map(Some).collect();
+        shards.extend(parity.into_iter().map(Some));
+        // 连续丢 4 个（= m），跨越数据/校验边界
+        for shard in shards.iter_mut().take(6).skip(2) {
+            *shard = None;
+        }
+
+        let decoder = FecDecoder::with_params(k, m).unwrap();
+        let recovered = decoder.reconstruct_data(&mut shards).unwrap();
+        for (i, s) in recovered.iter().enumerate() {
+            assert_eq!(s, &data[i], "突发丢失后分片 {} 恢复错误", i);
+        }
+    }
+
+    #[test]
+    fn test_fec_params_struct_validation() {
+        assert!(FecParams::new(0, 4).is_err());
+        assert!(FecParams::new(4, 0).is_err());
+        assert!(FecParams::new(200, 100).is_err());
+        let p = FecParams::new(100, 155).unwrap();
+        assert_eq!((p.k, p.m), (100, 155));
+        assert_eq!(
+            FecParams::default(),
+            FecParams {
+                k: FEC_DATA_SHARDS,
+                m: FEC_PARITY_SHARDS
+            }
+        );
     }
 }

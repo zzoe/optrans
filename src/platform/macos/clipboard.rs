@@ -39,20 +39,16 @@ impl MacClipboardChannel {
         }
         Ok(())
     }
-}
 
-impl FeedbackChannel for MacClipboardChannel {
-    fn write_text(&self, text: &str) -> OptransResult<()> {
-        Self::write_with("pbcopy", text)
-    }
-
-    fn read_text(&self) -> OptransResult<Option<String>> {
-        let output = Command::new("pbpaste")
+    /// 读取剪贴板文本（空串归一为 None）
+    fn read_with(cmd: &str) -> OptransResult<Option<String>> {
+        let output = Command::new(cmd)
             .output()
-            .map_err(|e| OptransError::Platform(format!("执行 pbpaste 失败: {}", e)))?;
+            .map_err(|e| OptransError::Platform(format!("执行 {} 失败: {}", cmd, e)))?;
         if !output.status.success() {
             return Err(OptransError::Platform(format!(
-                "pbpaste 退出码 {:?}",
+                "{} 退出码 {:?}",
+                cmd,
                 output.status.code()
             )));
         }
@@ -62,5 +58,54 @@ impl FeedbackChannel for MacClipboardChannel {
         } else {
             Ok(Some(text))
         }
+    }
+
+    /// 写入并回读校验，不一致时重试（首次 + 最多 2 次重试）
+    ///
+    /// 剪贴板重定向链路上写入偶发未同步到远端（回读到旧内容/空内容），
+    /// 单次写不可靠。失败必须报错而非静默忽略：丢一份关键报文会让发送端
+    /// 白等整个超时窗口。
+    fn write_verified(text: &str) -> OptransResult<()> {
+        const MAX_ATTEMPTS: usize = 3;
+        let mut last_err = String::new();
+        for attempt in 1..=MAX_ATTEMPTS {
+            match Self::write_with("pbcopy", text) {
+                Ok(()) => match Self::read_with("pbpaste") {
+                    Ok(Some(got)) if got == text => return Ok(()),
+                    Ok(other) => {
+                        last_err = format!(
+                            "回读内容不一致（期望 {} 字节，实际 {} 字节）",
+                            text.len(),
+                            other.as_ref().map(|s| s.len()).unwrap_or(0)
+                        )
+                    }
+                    Err(e) => last_err = format!("回读失败: {}", e),
+                },
+                Err(e) => last_err = format!("写入失败: {}", e),
+            }
+            if attempt < MAX_ATTEMPTS {
+                log::debug!(
+                    "剪贴板写入未确认（第 {}/{} 次）: {}，重试",
+                    attempt,
+                    MAX_ATTEMPTS,
+                    last_err
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        Err(OptransError::Platform(format!(
+            "pbcopy 写入未能确认（共 {} 次）: {}",
+            MAX_ATTEMPTS, last_err
+        )))
+    }
+}
+
+impl FeedbackChannel for MacClipboardChannel {
+    fn write_text(&self, text: &str) -> OptransResult<()> {
+        Self::write_verified(text)
+    }
+
+    fn read_text(&self) -> OptransResult<Option<String>> {
+        Self::read_with("pbpaste")
     }
 }

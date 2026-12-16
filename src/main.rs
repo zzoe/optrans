@@ -19,8 +19,11 @@ fn main() -> OptransResult<()> {
     let cmd = cli::parse_command();
 
     match cmd {
-        Command::Send { path, gray_levels, module_pixels, frame_interval_ms, feedback, fec_parity, feedback_timeout_ms } => {
+        Command::Send { path, gray_levels, module_pixels, frame_interval_ms, feedback, no_feedback, fec_parity, feedback_timeout_ms } => {
             validate_module_pixels(module_pixels)?;
+            // 反馈默认开启；--no-feedback 显式关闭
+            let feedback = feedback && !no_feedback;
+            let fec = optrans::common::fec::FecParams::default();
             info!("发送模式");
             info!("  文件: {:?}", path);
             info!("  模块像素: {}", module_pixels);
@@ -28,8 +31,13 @@ fn main() -> OptransResult<()> {
             info!("  帧边距: {}px", constants::FRAME_MARGIN_PX_DEFAULT);
             info!("  灰度级数: {}", gray_levels);
             info!("  心跳: 启用");
-            // 每组 parity 数：显式指定优先；否则反馈模式 16，盲发模式全量 64
-            let parity = fec_parity.unwrap_or(if feedback { 16 } else { 64 });
+            info!("  FEC 参数: k={} m={}", fec.k, fec.m);
+            info!("  反馈: {}", if feedback { "开启（等待接收端确认后发送）" } else { "关闭" });
+            // 每组 parity 数：显式指定优先；否则反馈模式 16，盲发模式全量 m
+            let parity = fec_parity
+                .unwrap_or(if feedback { 16 } else { fec.m as u16 })
+                .max(1)
+                .min(fec.m as u16);
             info!("  每组校验分片: {}", parity);
             if feedback {
                 let cfg = optrans::platform::feedback_channel::FeedbackConfig {
@@ -55,14 +63,16 @@ fn main() -> OptransResult<()> {
                 )
             }
         }
-        Command::Receive { output, feedback, feedback_interval, feedback_timeout_ms } => {
+        Command::Receive { output, feedback, no_feedback, feedback_interval, feedback_timeout_ms } => {
             validate_module_pixels(constants::MODULE_PIXELS_DEFAULT)?;
+            let feedback = feedback && !no_feedback;
             info!("接收模式");
             match &output {
                 Some(p) => info!("  输出: {:?}", p),
                 None => info!("  输出: <从发送端元数据解析>"),
             }
             info!("  模块像素: {}", constants::MODULE_PIXELS_DEFAULT);
+            info!("  反馈: {}", if feedback { "开启" } else { "关闭" });
             let fb = if feedback {
                 Some(optrans::platform::feedback_channel::FeedbackConfig {
                     report_interval_frames: feedback_interval,

@@ -18,7 +18,7 @@ use std::thread;
 
 use crate::common::constants;
 use crate::common::error::{OptransError, OptransResult};
-use crate::common::fec::{FecEncoder, fec_group_count};
+use crate::common::fec::{FecEncoder, FecParams, fec_group_count, group_to_block};
 use crate::sender::chunker::read_blocks_range;
 use crate::common::types::{BlockData, GrayEncodingConfig, MetaPayload};
 use crate::encoder::frame::Frame;
@@ -30,13 +30,17 @@ use crate::platform::win32::window::SenderWindow;
 
 use log::{debug, info, warn};
 
-/// 反馈模式下等待接收端锁定 meta 的上限；期间按 META_RESEND_MS 循环重画 meta。
-/// 接收端 Phase 1 的全屏扫描可能刚好错过一次 100ms 的 meta，重发让锁定
-/// 不再依赖扫描窗口与 meta 显示窗口的「巧合重叠」。
+/// 反馈模式下等待接收端锁定 meta 的告警间隔。
+///
+/// 发送端会一直停留在元数据页，直到收到接收端确认（REPORT）后才开始发送；
+/// 因此谁先打开都能正确工作。此间隔只用于周期性提示，不是超时。
 const META_LOCK_TIMEOUT_MS: u64 = 5000;
 
 /// meta 重发间隔（接收端一次全屏扫描通常 <300ms，此间隔保证 5s 内多次采样）
 const META_RESEND_MS: u64 = 250;
+
+/// 未收到 DONE 时重新广播元数据的时长（发送端先开/接收端重启时可重新锁定）
+const META_REBROADCAST_MS: u64 = 3000;
 
 /// 无反馈模式没有锁定信号，无法循环重发；把单次驻留从 100ms 拉长到 600ms，
 /// 让接收端 Phase 1 的全屏扫描（单轮可能 >100ms）至少有一次完整覆盖机会。
@@ -301,12 +305,136 @@ impl RateController {
     }
 }
 
+/// 传输中增量重传的调度常量
+const RETRANSMIT_CHECK_EVERY: u32 = 4; // 每发约 4 帧检查一次最新 REPORT
+const RETRANSMIT_INJECT_EVERY: u32 = 8; // 每约 8 帧最多插入 1 个重传帧
+
+/// 传输中增量重传调度器（纯状态机，便于单测）
+///
+/// 渲染线程每发一帧推进计数器：定期读取最新 REPORT，用缺失块位图重建待重传
+/// 队列；注入重传帧受频率上限约束，避免挤占正常数据帧。无反馈/无缺口时队列
+/// 始终为空，行为与旧实现完全一致。
+struct RetransmitScheduler {
+    last_report_seq: u16,
+    pending: std::collections::VecDeque<u32>,
+    /// 本次报告轮次内已重传的块，避免同一轮重复补同一块
+    sent_this_round: std::collections::HashSet<u32>,
+    since_check: u32,
+    since_inject: u32,
+}
+
+impl RetransmitScheduler {
+    fn new() -> Self {
+        Self {
+            last_report_seq: 0,
+            pending: std::collections::VecDeque::new(),
+            sent_this_round: std::collections::HashSet::new(),
+            since_check: 0,
+            since_inject: 0,
+        }
+    }
+
+    /// 每发出一个正常帧调用一次
+    fn on_frame_sent(&mut self) {
+        self.since_check = self.since_check.saturating_add(1);
+        self.since_inject = self.since_inject.saturating_add(1);
+    }
+
+    /// 是否到了检查最新 REPORT 的时机
+    fn check_due(&self) -> bool {
+        self.since_check >= RETRANSMIT_CHECK_EVERY
+    }
+
+    /// 是否到了可注入重传帧的时机
+    fn inject_due(&self) -> bool {
+        !self.pending.is_empty() && self.since_inject >= RETRANSMIT_INJECT_EVERY
+    }
+
+    /// 复位检查计数（本轮已检查过报告）
+    fn clear_check(&mut self) {
+        self.since_check = 0;
+    }
+
+    /// 用最新 REPORT 重建队列；返回是否接受了新报告
+    ///
+    /// 只接受 report_seq 变化（FeedbackSnapshot 已过滤过期报文）；新一轮报告
+    /// 会清空「本轮已发」，允许再次补发仍缺失的块。
+    fn update_report(&mut self, report_seq: u16, missing: &[u32]) -> bool {
+        if report_seq == 0 || report_seq == self.last_report_seq {
+            return false;
+        }
+        self.last_report_seq = report_seq;
+        self.pending.clear();
+        self.sent_this_round.clear();
+        let mut seen = std::collections::HashSet::new();
+        for &b in missing {
+            if seen.insert(b) {
+                self.pending.push_back(b);
+            }
+        }
+        self.since_check = 0;
+        self.since_inject = 0;
+        true
+    }
+
+    /// 取出下一个待重传块（跳过本轮已发的）
+    fn next_retransmit(&mut self) -> Option<u32> {
+        while let Some(b) = self.pending.pop_front() {
+            if self.sent_this_round.insert(b) {
+                self.since_inject = 0;
+                return Some(b);
+            }
+        }
+        None
+    }
+}
+
+/// 读取指定块并渲染成一帧重传数据帧；返回 false 表示像素管道已关闭（应停止渲染）
+#[allow(clippy::too_many_arguments)]
+fn render_retransmit_frame(
+    tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
+    path: &Path,
+    block_size: usize,
+    block_idx: u32,
+    seq: u16,
+    total_blocks: u32,
+    module_pixels: u32,
+    modules_w: u32,
+    modules_h: u32,
+    gray: &GrayEncodingConfig,
+    heartbeat: bool,
+    encoding_mode_bit: u8,
+) -> bool {
+    let blocks = match read_blocks_range(path, block_size, block_idx, 1) {
+        Ok(b) => b,
+        Err(e) => {
+            warn!("增量重传读取块 {} 失败: {}", block_idx, e);
+            return true;
+        }
+    };
+    if blocks.is_empty() {
+        return true;
+    }
+    let refs: Vec<&BlockData> = blocks.iter().collect();
+    let frame = match Frame::new_data_merged(&refs, seq, total_blocks, encoding_mode_bit) {
+        Ok(f) => f,
+        Err(e) => {
+            warn!("增量重传构帧失败（块 {}）: {}", block_idx, e);
+            return true;
+        }
+    };
+    debug!("  [RETX] seq={} block={}", seq, block_idx);
+    let pixels = render_frame_default(&frame, module_pixels, modules_w, modules_h, gray, heartbeat);
+    tx.send(pixels).is_ok()
+}
+
 /// 执行发送操作的主入口（仅 Windows：发送端需要全屏置顶窗口）
 /// `feedback`: Some = 启用带外反馈（速率闭环 + 按缺失块位图 ARQ 重传）。
-/// `parity_shards_per_group`: 每组实际发送的 parity 分片数（≤ 常量 m）。
+/// `parity_shards_per_group`: 每组实际发送的 parity 分片数（≤ 内部 m）。
 ///   反馈模式下默认给 16：实测每组只缺 2~5 块，16 个 parity 足以覆盖，
 ///   却比全量 64 个少发 48×4=192 帧（约 29% 空口时间）。
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 pub fn run_send(
     path: PathBuf,
     gray_levels: u32,
@@ -315,6 +443,8 @@ pub fn run_send(
     feedback: Option<crate::platform::feedback_channel::FeedbackConfig>,
     parity_shards_per_group: u16,
 ) -> OptransResult<()> {
+    // FEC 参数固定为工程默认值：接收端从元数据读取，用户无需配置
+    let fec = FecParams::default();
     crate::common::types::validate_module_pixels(module_pixels)?;
     let frame_margin = constants::FRAME_MARGIN_PX_DEFAULT;
     let enable_heartbeat = true;
@@ -354,9 +484,9 @@ pub fn run_send(
     let scan = crate::sender::chunker::scan_file(Path::new(&path), block_size)?;
 
     let total_blocks = scan.total_blocks();
-    let fec_k = constants::FEC_DATA_SHARDS as u16;
-    let fec_m = constants::FEC_PARITY_SHARDS as u16;
-    let fec_groups = fec_group_count(scan.block_sizes.len());
+    let fec_k = fec.k as u16;
+    let fec_m = fec.m as u16;
+    let fec_groups = fec_group_count(scan.block_sizes.len(), fec.k);
     // FEC 分片长度 = block_size（最后一块数据补零到此长度）
     let fec_shard_size = block_size as u32;
 
@@ -380,6 +510,7 @@ pub fn run_send(
         Path::new(&path),
         &scan,
         block_size,
+        fec,
     )?);
 
     // 4. 构建 MetaPayload（含 FEC 参数）
@@ -392,6 +523,7 @@ pub fn run_send(
         fec_m,
         fec_groups,
         fec_shard_size,
+        protocol_version: crate::common::types::META_PROTOCOL_VERSION,
     };
 
     // 5. 预构建元数据帧和 EOT 帧
@@ -400,12 +532,11 @@ pub fn run_send(
     let data_plan = plan_data_frames(&scan.block_sizes, max_payload_per_frame);
     let total_data_frames = data_plan.len();
     // 校验帧计划：按需截断到每组 m_eff 个（反馈模式默认 16，省大量空口）
-    let m_eff = parity_shards_per_group
-        .max(1)
-        .min(constants::FEC_PARITY_SHARDS as u16);
+    let m_eff = parity_shards_per_group.max(1).min(fec.m as u16);
     let mut parity_plan = plan_parity_frames(
         &parity_shards,
         1u16.wrapping_add(total_data_frames as u16),
+        fec.m,
     );
     parity_plan.retain(|e| e.parity_idx < m_eff);
     // EOT seq = 1(meta) + 数据帧数 + 校验帧数（wrapping 与帧计划分配一致）
@@ -431,7 +562,7 @@ pub fn run_send(
         total_data_frames,
         total_parity_frames,
         m_eff,
-        constants::FEC_PARITY_SHARDS,
+        fec.m,
         total_data_frames + total_parity_frames
     );
 
@@ -485,11 +616,11 @@ pub fn run_send(
         );
         progress_sent += 1;
 
-        // 反馈模式：循环重画 meta，直到收到本次会话的首份 REPORT（=接收端已锁定）
-        // 或超过 META_LOCK_TIMEOUT_MS；无反馈时保持原单次驻留行为。
-        let lock_deadline =
-            std::time::Instant::now() + std::time::Duration::from_millis(META_LOCK_TIMEOUT_MS);
+        // 反馈模式：循环重画 meta，**一直停留在此页**，直到收到本次会话的首份
+        // REPORT（=接收端已锁定）。这样发送端先开、接收端后开都没有问题；
+        // 无反馈时保持原单次驻留行为。
         let mut shown = 0u32;
+        let mut last_wait_log = std::time::Instant::now();
         loop {
             window.update_bitmap(&pixels);
             window.update_progress(&crate::sender::progress::ProgressView {
@@ -517,26 +648,24 @@ pub fn run_send(
 
             let seq = link.peek().0;
             if seq != 0 && seq != lock_baseline {
-                info!("✅ 接收端已锁定（meta 第 {} 次显示）", shown);
+                info!("✅ 接收端已确认元数据（第 {} 次显示），开始传输", shown);
                 break;
             }
             if shown == 1 {
                 info!(
-                    "□ 元数据帧已显示，等待接收端锁定（最长 {}ms，每 {}ms 重发）...",
-                    META_LOCK_TIMEOUT_MS, META_RESEND_MS
+                    "□ 元数据帧已显示，停留在元数据页等待接收端确认（每 {}ms 重发）...",
+                    META_RESEND_MS
                 );
             }
-            let left = lock_deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis() as u64;
-            if left == 0 {
+            if last_wait_log.elapsed()
+                >= std::time::Duration::from_millis(META_LOCK_TIMEOUT_MS)
+            {
                 warn!(
-                    "等待接收端锁定超时（{}ms），继续发送数据帧（未锁定则接收端无法收全）",
-                    META_LOCK_TIMEOUT_MS
+                    "仍在等待接收端确认元数据：请确认接收端已启动、且两端剪贴板通道可用"
                 );
-                break;
+                last_wait_log = std::time::Instant::now();
             }
-            if !window.wait_with_message_pump(META_RESEND_MS.min(left)) {
+            if !window.wait_with_message_pump(META_RESEND_MS) {
                 info!("用户中止发送");
                 return Ok(());
             }
@@ -556,6 +685,8 @@ pub fn run_send(
     let render_gray = gray_config.clone();
     let render_path = path.clone();
     let render_parity = Arc::clone(&parity_shards);
+    // 渲染线程读取同一份反馈快照，用于传输中增量重传（无反馈时为 None）
+    let rt_snapshot = fb_link.as_ref().map(|l| l.snapshot());
     thread::spawn(move || {
         let emit = |frame: &Frame| -> bool {
             let pixels = render_frame_default(
@@ -567,6 +698,45 @@ pub fn run_send(
                 enable_heartbeat,
             );
             render_tx.send(pixels).is_ok()
+        };
+
+        let mut sched = rt_snapshot.as_ref().map(|_| RetransmitScheduler::new());
+        // 重传帧使用独立序号，接在 EOT 之后，避免与正常帧/EOT 冲突
+        let mut rt_seq = eot_seq;
+        // 每发完一个正常帧调用：按节奏检查反馈并按上限插入一个重传帧
+        let post_frame = |sched: &mut Option<RetransmitScheduler>, rt_seq: &mut u16| -> bool {
+            let (Some(s), Some(snap)) = (sched.as_mut(), rt_snapshot.as_ref()) else {
+                return true;
+            };
+            s.on_frame_sent();
+            if s.check_due() {
+                s.clear_check();
+                let (seq, missing) = {
+                    let g = snap.lock().unwrap();
+                    (g.report_seq(), g.missing_blocks())
+                };
+                s.update_report(seq, &missing);
+            }
+            if s.inject_due() {
+                if let Some(block_idx) = s.next_retransmit() {
+                    *rt_seq = rt_seq.wrapping_add(1);
+                    return render_retransmit_frame(
+                        &render_tx,
+                        &render_path,
+                        block_size,
+                        block_idx,
+                        *rt_seq,
+                        total_blocks,
+                        module_pixels,
+                        modules_w,
+                        modules_h,
+                        &render_gray,
+                        enable_heartbeat,
+                        encoding_mode_bit,
+                    );
+                }
+            }
+            true
         };
 
         // 数据帧：逐帧第二遍读取所需块（每帧至多 max_payload_per_frame 字节）
@@ -601,6 +771,9 @@ pub fn run_send(
             if !emit(&frame) {
                 return;
             }
+            if !post_frame(&mut sched, &mut rt_seq) {
+                return;
+            }
         }
 
         // 校验帧：按交错序逐个取常驻校验分片
@@ -623,6 +796,9 @@ pub fn run_send(
             if !emit(&frame) {
                 return;
             }
+            if !post_frame(&mut sched, &mut rt_seq) {
+                return;
+            }
         }
         // render_tx dropped → display loop 的 rx.recv() 返回 Err
     });
@@ -635,6 +811,12 @@ pub fn run_send(
     // 约 40ms）再等满 interval，实测 200ms 被拉成 240ms（慢 20%）。
     let mut rate = RateController::new(interval_ms);
     let mut last_seen_report = 0u16;
+    // 反馈健康度：数据阶段开始计时 + 是否收到过任何 REPORT。
+    // 剪贴板通道可能整体不通（远程桌面禁用、权限受限等），此时重传/ARQ
+    // 全都无从谈起，只能降级为盲发并尽快结束，避免无谓等待。
+    let data_phase_start = std::time::Instant::now();
+    let mut any_report = fb_link.as_ref().map(|l| l.peek().0 != 0).unwrap_or(false);
+    let mut warned_no_report = false;
     for pixels in render_rx.into_iter() {
         let frame_start = std::time::Instant::now();
         if !window.process_messages() {
@@ -644,15 +826,27 @@ pub fn run_send(
 
         if let Some(link) = &fb_link {
             let (seq, q, missing, wt, _done) = link.peek();
-            if seq != 0 && seq != last_seen_report {
-                last_seen_report = seq;
-                if let Some(next) = rate.observe(q, wt) {
-                    info!(
-                        "速率闭环: 质量 {}% / 缺 {} 块 → 帧间隔 {}ms → {}ms",
-                        q, missing, rate.interval(), next
-                    );
+            if seq != 0 {
+                any_report = true;
+                if seq != last_seen_report {
+                    last_seen_report = seq;
+                    if let Some(next) = rate.observe(q, wt) {
+                        info!(
+                            "速率闭环: 质量 {}% / 缺 {} 块 → 帧间隔 {}ms → {}ms",
+                            q, missing, rate.interval(), next
+                        );
+                    }
                 }
             }
+        }
+        // 数据阶段超过 5s 仍没有任何反馈：告警一次，之后继续盲发
+        if fb_link.is_some()
+            && !any_report
+            && !warned_no_report
+            && data_phase_start.elapsed() >= std::time::Duration::from_secs(5)
+        {
+            warn!("数据阶段已超过 5s 未收到任何反馈（剪贴板通道可能不通），继续盲发");
+            warned_no_report = true;
         }
 
         // 先刷进度带（独立 WM_PAINT，不 flush），再由 update_bitmap 刷帧并统一 flush
@@ -667,7 +861,8 @@ pub fn run_send(
             total_blocks,
         });
         window.update_bitmap(&pixels);
-        progress_sent = progress_sent.saturating_add(1);
+        // 传输中增量重传会额外插入帧，进度不超过总数
+        progress_sent = progress_sent.saturating_add(1).min(progress_total);
         // 扣掉本帧已耗时，保证长期帧率 = 1/interval
         let elapsed = frame_start.elapsed().as_millis() as u64;
         let wait = rate.interval().saturating_sub(elapsed);
@@ -713,28 +908,105 @@ pub fn run_send(
         return Ok(());
     }
 
-    // ── 带外反馈：按缺失块位图 ARQ 重传数据块 ──
+    // ── 带外反馈：按缺失块位图 ARQ 重传数据块；未完成则重新广播元数据继续 ──
     if let (Some(cfg), Some(link)) = (feedback, &fb_link) {
-        run_arq(
-            &mut window,
-            link,
-            Path::new(&path),
-            block_size,
-            total_blocks,
-            module_pixels,
-            modules_w,
-            modules_h,
-            &gray_config,
-            encoding_mode_bit,
-            &mut rate,
-            eot_seq,
-            progress_total,
-            &cfg,
-        )?;
+        // EOT 驻留期间可能刚收到首份报告，这里再确认一次
+        let has_report = any_report || link.peek().0 != 0;
+        if !has_report {
+            // 理论上元数据页会一直等到确认才继续；这里兜底
+            warn!("全程未收到接收端反馈，跳过 ARQ 重传（避免无谓等待）");
+        } else {
+            let mut pass = 0u32;
+            loop {
+                let outcome = run_arq(
+                    &mut window,
+                    link,
+                    Path::new(&path),
+                    block_size,
+                    total_blocks,
+                    module_pixels,
+                    modules_w,
+                    modules_h,
+                    &gray_config,
+                    encoding_mode_bit,
+                    &mut rate,
+                    eot_seq,
+                    progress_total,
+                    &cfg,
+                )?;
+                match outcome {
+                    ArqOutcome::Done => break,
+                    ArqOutcome::Aborted => {
+                        info!("用户中止发送");
+                        return Ok(());
+                    }
+                    ArqOutcome::TimedOut => {
+                        pass += 1;
+                        // 重新广播元数据：让「发送端先开、接收端后来」或接收端重启
+                        // 都能重新锁定，然后继续按缺口重传，直到 DONE。
+                        warn!(
+                            "第 {} 轮未完成，重新广播元数据并继续等待接收端（缺 {} 块）",
+                            pass,
+                            link.peek().2
+                        );
+                        let meta_gray = GrayEncodingConfig::new(2)?;
+                        let meta_px = render_frame_default(
+                            &meta_frame,
+                            module_pixels,
+                            modules_w,
+                            modules_h,
+                            &meta_gray,
+                            false,
+                        );
+                        let seq_before = link.peek().0;
+                        let rebroadcast_deadline = std::time::Instant::now()
+                            + std::time::Duration::from_millis(META_REBROADCAST_MS);
+                        loop {
+                            window.update_bitmap(&meta_px);
+                            if !window.wait_with_message_pump(META_RESEND_MS) {
+                                info!("用户中止发送");
+                                return Ok(());
+                            }
+                            // 有新报告说明接收端在线；或广播时长已到
+                            if link.peek().0 != seq_before
+                                || std::time::Instant::now() >= rebroadcast_deadline
+                            {
+                                break;
+                            }
+                        }
+                        // 再显示一次 EOT，让新锁定的接收端进入确认窗口
+                        let eot_px = render_frame_default(
+                            &eot_frame,
+                            module_pixels,
+                            modules_w,
+                            modules_h,
+                            &gray_config,
+                            false,
+                        );
+                        window.update_bitmap(&eot_px);
+                        if !window.wait_with_message_pump(EOT_DWELL_MS) {
+                            info!("用户中止发送");
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     info!("发送完成，窗口即将关闭");
     Ok(())
+}
+
+/// 一轮 ARQ 等待窗口的结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArqOutcome {
+    /// 已确认完成（收到 DONE(OK) 或已确知无缺口）
+    Done,
+    /// 本轮窗口结束仍未完成，可重新广播元数据后继续
+    TimedOut,
+    /// 用户中止
+    Aborted,
 }
 
 /// EOT 后的 ARQ 重传循环（Windows 发送端，带反馈时调用）
@@ -760,7 +1032,7 @@ fn run_arq(
     eot_seq: u16,
     progress_total: u32,
     cfg: &crate::platform::feedback_channel::FeedbackConfig,
-) -> OptransResult<()> {
+) -> OptransResult<ArqOutcome> {
     use std::time::{Duration, Instant};
 
     let deadline = Instant::now() + Duration::from_millis(cfg.wait_timeout_ms);
@@ -779,7 +1051,7 @@ fn run_arq(
     loop {
         if !window.process_messages() {
             info!("用户中止发送");
-            return Ok(());
+            return Ok(ArqOutcome::Aborted);
         }
 
         // 读快照
@@ -799,13 +1071,14 @@ fn run_arq(
         if let Some(result) = done {
             match result {
                 crate::common::feedback::DoneResult::Ok => {
-                    info!("✅ 收到接收端 DONE(OK)，传输确认成功")
+                    info!("✅ 收到接收端 DONE(OK)，传输确认成功");
+                    return Ok(ArqOutcome::Done);
                 }
                 crate::common::feedback::DoneResult::Fail => {
-                    warn!("接收端 DONE(FAIL)：缺口无法在当前条件下补齐")
+                    warn!("接收端 DONE(FAIL)：缺口无法在当前条件下补齐");
+                    return Ok(ArqOutcome::TimedOut);
                 }
             }
-            break;
         }
 
         // 缺口位置实时反映到进度条：红标随重传收敛而减少
@@ -828,18 +1101,19 @@ fn run_arq(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             warn!(
-                "ARQ 等待超时（缺 {} 块未补齐），按现状收口",
+                "ARQ 等待超时（缺 {} 块未补齐），重新广播元数据后继续",
                 missing_count
             );
-            break;
+            return Ok(ArqOutcome::TimedOut);
         }
 
-        // 无缺口报告：可能已完整但 DONE 还没到，短暂等待
+        // 无缺口报告：可能已完整但 DONE 还没到，短暂等待。
+        // 注意：从未收到过任何 REPORT 时不能判定完成，只能继续等本轮超时。
         if missing_blocks.is_empty() {
             window.wait_with_message_pump(120);
-            if last_progress.elapsed() >= Duration::from_secs(8) {
+            if report_seq != 0 && last_progress.elapsed() >= Duration::from_secs(8) {
                 info!("无缺口且长时间无 DONE，视为已完成收口");
-                break;
+                return Ok(ArqOutcome::Done);
             }
             continue;
         }
@@ -857,10 +1131,10 @@ fn run_arq(
             stalled_rounds += 1;
             if stalled_rounds >= 8 {
                 warn!(
-                    "ARQ 连续 {} 轮无进展（缺 {} 块），放弃",
+                    "ARQ 连续 {} 轮无进展（缺 {} 块），重新广播元数据后继续",
                     stalled_rounds, missing_count
                 );
-                break;
+                return Ok(ArqOutcome::TimedOut);
             }
         }
 
@@ -911,7 +1185,7 @@ fn run_arq(
             let wait = interval.saturating_sub(elapsed);
             if !window.wait_with_message_pump(wait) {
                 info!("用户中止发送");
-                return Ok(());
+                return Ok(ArqOutcome::Aborted);
             }
             sent += 1;
         }
@@ -930,7 +1204,7 @@ fn run_arq(
         loop {
             if !window.process_messages() {
                 info!("用户中止发送");
-                return Ok(());
+                return Ok(ArqOutcome::Aborted);
             }
             if link.peek().0 != seq_before {
                 break; // 收到新报告
@@ -942,8 +1216,6 @@ fn run_arq(
             window.wait_with_message_pump(100);
         }
     }
-
-    Ok(())
 }
 
 /// 数据帧计划条目（M10：轻量索引，帧载荷惰性生成）
@@ -1006,8 +1278,7 @@ fn plan_data_frames(block_sizes: &[usize], max_payload_per_frame: usize) -> Vec<
 ///
 /// 交错使单组内的校验帧在时间上分散，避免 Horizon 连续丢帧导致整组全丢。
 /// seq 按实际发送顺序分配，确保接收端漏帧检测（基于 seq 连续性）准确。
-fn plan_parity_frames(parity: &ParityShards, first_seq: u16) -> Vec<ParityFramePlan> {
-    let m = constants::FEC_PARITY_SHARDS;
+fn plan_parity_frames(parity: &ParityShards, first_seq: u16, m: usize) -> Vec<ParityFramePlan> {
     let mut plan = Vec::new();
     let mut global_seq = first_seq;
 
@@ -1035,37 +1306,34 @@ struct ParityShards {
 
 /// 流式 FEC 编码（M10）：逐组第二遍读取块数据，仅校验分片常驻内存
 ///
-/// 每组 k 个数据块（最后一组不足 k 个时补零分片），生成 m 个校验分片。
+/// 组成员按交叉映射取：组 g 的第 p 个分片是块 `g + p*G`
+/// （G = 组数）。连续块因此分散到不同组，连续丢帧不会集中击穿同一组。
+/// 不足 k 个成员的组用零分片补齐。
 fn build_parity_shards_streaming(
     path: &Path,
     scan: &crate::sender::chunker::FileScan,
     block_size: usize,
+    fec: FecParams,
 ) -> OptransResult<ParityShards> {
-    let k = constants::FEC_DATA_SHARDS;
-    let encoder = FecEncoder::new()?;
+    let k = fec.k;
+    let encoder = FecEncoder::with_params(fec.k, fec.m)?;
 
     let total_blocks = scan.block_sizes.len();
-    let num_groups = fec_group_count(total_blocks) as usize;
+    let num_groups = fec_group_count(total_blocks, fec.k) as usize;
     let mut groups: Vec<Vec<Vec<u8>>> = Vec::with_capacity(num_groups);
 
     // 复用的零分片（不足 k 个的组用零补齐，避免重复分配）
     let zero_shard = vec![0u8; block_size];
 
+    // 交叉映射要按组随机跳读块，复用同一文件句柄，避免每块 open/close
+    let mut file = std::fs::File::open(path)?;
+
     for g in 0..num_groups {
-        let start = g * k;
-        let end = std::cmp::min(start + k, total_blocks);
-
-        let blocks = crate::sender::chunker::read_blocks_range(
-            path,
-            block_size,
-            start as u32,
-            (end - start) as u32,
-        )?;
-
         let mut data_shards: Vec<Vec<u8>> = Vec::with_capacity(k);
-        for i in 0..k {
-            if start + i < end {
-                let mut shard = blocks[i].data.clone();
+        for p in 0..k {
+            let block_idx = group_to_block(g as u16, p as u16, num_groups as u32);
+            if (block_idx as usize) < total_blocks {
+                let mut shard = read_block_at(&mut file, block_size, block_idx)?;
                 shard.resize(block_size, 0u8);
                 data_shards.push(shard);
             } else {
@@ -1078,6 +1346,27 @@ fn build_parity_shards_streaming(
     }
 
     Ok(ParityShards { groups })
+}
+
+/// 从已打开文件的指定块位置读取一块（最后一块可能短于 block_size）
+fn read_block_at(
+    file: &mut std::fs::File,
+    block_size: usize,
+    block_index: u32,
+) -> OptransResult<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(block_index as u64 * block_size as u64))?;
+    let mut buf = vec![0u8; block_size];
+    let mut filled = 0usize;
+    while filled < block_size {
+        let n = file.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    Ok(buf)
 }
 
 /// 发送端存根：非 Windows 平台不支持发送（需要全屏置顶窗口）
@@ -1160,17 +1449,17 @@ mod tests {
         let k = constants::FEC_DATA_SHARDS;
         let encoder = FecEncoder::new().unwrap();
         let total_blocks = manifest.blocks.len();
-        let num_groups = fec_group_count(total_blocks) as usize;
+        let num_groups = fec_group_count(total_blocks, k) as usize;
         let mut groups = Vec::with_capacity(num_groups);
         let zero_shard = vec![0u8; block_size];
 
         for g in 0..num_groups {
-            let start = g * k;
-            let end = std::cmp::min(start + k, total_blocks);
             let mut data_shards: Vec<Vec<u8>> = Vec::with_capacity(k);
-            for i in 0..k {
-                if start + i < end {
-                    let mut shard = manifest.blocks[start + i].data.clone();
+            for p in 0..k {
+                // 与生产实现相同的交叉映射：组 g 的第 p 个分片是块 g + p*G
+                let block_idx = group_to_block(g as u16, p as u16, num_groups as u32);
+                if (block_idx as usize) < total_blocks {
+                    let mut shard = manifest.blocks[block_idx as usize].data.clone();
                     shard.resize(block_size, 0u8);
                     data_shards.push(shard);
                 } else {
@@ -1222,7 +1511,8 @@ mod tests {
         let scan = crate::sender::chunker::scan_file(&path, block_size).unwrap();
 
         let legacy = build_parity_shards_legacy(&manifest, block_size);
-        let streaming = build_parity_shards_streaming(&path, &scan, block_size).unwrap();
+        let streaming =
+            build_parity_shards_streaming(&path, &scan, block_size, FecParams::default()).unwrap();
 
         assert_eq!(streaming.groups.len(), legacy.len());
         for (a, b) in streaming.groups.iter().zip(legacy.iter()) {
@@ -1246,10 +1536,14 @@ mod tests {
         let total_blocks = scan.total_blocks();
 
         // 新路径：帧计划 + 流式构帧
-        let parity = build_parity_shards_streaming(&path, &scan, block_size).unwrap();
+        let parity =
+            build_parity_shards_streaming(&path, &scan, block_size, FecParams::default()).unwrap();
         let data_plan = plan_data_frames(&scan.block_sizes, max_payload);
-        let parity_plan =
-            plan_parity_frames(&parity, 1u16.wrapping_add(data_plan.len() as u16));
+        let parity_plan = plan_parity_frames(
+            &parity,
+            1u16.wrapping_add(data_plan.len() as u16),
+            constants::FEC_PARITY_SHARDS,
+        );
         let new_frames = build_frames_from_plan(
             &path,
             block_size,
@@ -1324,11 +1618,52 @@ mod tests {
         assert!(scan.block_sizes.is_empty());
         assert_eq!(scan.total_blocks(), 0);
 
-        let parity = build_parity_shards_streaming(&path, &scan, block_size).unwrap();
+        let parity =
+            build_parity_shards_streaming(&path, &scan, block_size, FecParams::default()).unwrap();
         assert!(parity.groups.is_empty());
         assert!(plan_data_frames(&scan.block_sizes, 100).is_empty());
-        assert!(plan_parity_frames(&parity, 1).is_empty());
+        assert!(plan_parity_frames(&parity, 1, constants::FEC_PARITY_SHARDS).is_empty());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retransmit_scheduler_dedup_and_rate_limit() {
+        let mut s = RetransmitScheduler::new();
+
+        // 未收到报告：永不注入
+        for _ in 0..100 {
+            s.on_frame_sent();
+            assert!(!s.inject_due());
+        }
+
+        // 首次报告：接受并去重（重复块只排一次）
+        assert!(s.update_report(1, &[5, 5, 9, 9, 5, 12]));
+        assert_eq!(s.pending.len(), 3);
+
+        // 同一报告序号不重复接受，队列保持
+        assert!(!s.update_report(1, &[1, 2]));
+        assert_eq!(s.pending.len(), 3);
+
+        // 注入受频率上限约束：至少等 RETRANSMIT_INJECT_EVERY 帧
+        for _ in 0..(RETRANSMIT_INJECT_EVERY - 1) {
+            s.on_frame_sent();
+            assert!(!s.inject_due());
+        }
+        s.on_frame_sent();
+        assert!(s.inject_due());
+        assert_eq!(s.next_retransmit(), Some(5));
+        // 取出后立即复位注入计数
+        assert!(!s.inject_due());
+
+        // 新报告：清空旧队列，允许再次补发仍缺失的块
+        assert!(s.update_report(2, &[5, 20]));
+        assert_eq!(s.next_retransmit(), Some(5));
+        assert_eq!(s.next_retransmit(), Some(20));
+        assert_eq!(s.next_retransmit(), None);
+
+        // report_seq=0（尚未有反馈）不改变状态
+        assert!(!s.update_report(0, &[1]));
+        assert_eq!(s.next_retransmit(), None);
     }
 }

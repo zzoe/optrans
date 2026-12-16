@@ -40,12 +40,18 @@ pub enum Command {
               value_parser = clap::value_parser!(u64).range(20..=5000))]
         frame_interval_ms: u64,
         /// 启用带外反馈（剪贴板重定向）：接收端回报缺口，发送端按需重传数据块。
+        /// 默认开启——发送端会停在元数据页等待接收端确认后再传输，
+        /// 因此谁先打开都能正确工作。用 --no-feedback 关闭。
         /// 仅 Windows 发送端支持；反馈会占用剪贴板。
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = true)]
         feedback: bool,
-        /// 每组实际发送的 FEC 校验分片数（≤64）。不指定时：启用反馈给 16，
-        /// 否则给 64。反馈模式下 ARQ 可补缺口，16 个 parity 已足够覆盖实测
-        /// 2~5 块的组缺口，却少发约 29% 的空口帧。
+        /// 关闭带外反馈（默认开启）。关闭后发送端无法确认接收端已收到元数据，
+        /// 会改为短暂驻留后盲发。
+        #[arg(long = "no-feedback")]
+        no_feedback: bool,
+        /// 每组实际发送的 FEC 校验分片数（≤ 默认 m）。不指定时：反馈模式给 16，
+        /// 否则给全量 m。反馈模式下 ARQ 可补缺口，16 个 parity 已足够覆盖实测
+        /// 2~5 块的组缺口，却少发大量空口帧。
         #[arg(long)]
         fec_parity: Option<u16>,
         /// EOT 后等待反馈/重传的超时（毫秒）。默认 30000（ARQ 需多轮重传+反馈回落）。
@@ -57,9 +63,12 @@ pub enum Command {
         /// 输出文件路径（可选；不指定时从发送端元数据解析文件名）
         output: Option<std::path::PathBuf>,
         /// 启用带外反馈：把缺口快照/结果写入本机剪贴板供远程发送端读取。
-        /// Windows 与 macOS 均支持；会占用剪贴板。
-        #[arg(long, default_value_t = false)]
+        /// 默认开启；用 --no-feedback 关闭。会占用剪贴板。
+        #[arg(long, default_value_t = true)]
         feedback: bool,
+        /// 关闭带外反馈（默认开启）。
+        #[arg(long = "no-feedback")]
+        no_feedback: bool,
         /// 每收到 N 个新帧上报一次缺口快照。默认 8。
         #[arg(long, default_value_t = 8)]
         feedback_interval: usize,

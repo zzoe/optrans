@@ -22,6 +22,7 @@ fn meta() -> MetaPayload {
         fec_m: 64,
         fec_groups: 1,
         fec_shard_size: 100,
+        protocol_version: 1,
     }
 }
 

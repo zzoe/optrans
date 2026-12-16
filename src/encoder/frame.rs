@@ -40,6 +40,7 @@ impl Frame {
     ///
     /// 载荷格式：name_len(1B) + name + file_size(8B LE) + sha256(32B) + total_blocks(4B LE)
     ///          + fec_k(2B LE) + fec_m(2B LE) + fec_groups(4B LE) + fec_shard_size(4B LE)
+    ///          + protocol_version(2B LE)
     /// 元数据帧始终为二值模式。
     pub fn new_metadata(meta: &MetaPayload, seq: u16) -> OptransResult<Frame> {
         let file_name_bytes = meta.file_name.as_bytes();
@@ -51,8 +52,9 @@ impl Frame {
             )));
         }
 
-        // 载荷：name_len(1) + name + file_size(8) + sha256(32) + total_blocks(4) + FEC(12)
-        let payload_len = 1 + file_name_bytes.len() + 8 + 32 + 4 + 12;
+        // 载荷：name_len(1) + name + file_size(8) + sha256(32) + total_blocks(4)
+        //      + FEC(12) + protocol_version(2)
+        let payload_len = 1 + file_name_bytes.len() + 8 + 32 + 4 + 12 + 2;
         let mut payload = Vec::with_capacity(payload_len);
 
         payload.push(file_name_bytes.len() as u8);
@@ -65,6 +67,8 @@ impl Frame {
         payload.extend_from_slice(&meta.fec_m.to_le_bytes());
         payload.extend_from_slice(&meta.fec_groups.to_le_bytes());
         payload.extend_from_slice(&meta.fec_shard_size.to_le_bytes());
+        // 协议版本：接收端据此选择 FEC 分组映射（0 = 旧版连续区间）
+        payload.extend_from_slice(&meta.protocol_version.to_le_bytes());
 
         let info = FormatInfo::new_meta(seq, meta.total_blocks, payload.len() as u32);
 
@@ -219,6 +223,7 @@ mod tests {
             fec_m: 0,
             fec_groups: 0,
             fec_shard_size: 0,
+            protocol_version: 0,
         }
     }
 

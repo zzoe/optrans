@@ -977,6 +977,18 @@ pub fn parse_meta_payload(payload: &[u8]) -> OptransResult<MetaPayload> {
         (0, 0, 0, 0)
     };
 
+    // 协议版本（v1+ 追加在 FEC 字段之后）：旧版载荷无此字段，默认 0，
+    // 接收端据此对旧发送端使用连续区间分组。
+    let protocol_version = if offset + 14 <= payload.len() {
+        u16::from_le_bytes(
+            payload[offset + 12..offset + 14]
+                .try_into()
+                .map_err(|_| OptransError::FrameDecode("protocol_version 解析失败".to_string()))?,
+        )
+    } else {
+        0
+    };
+
     Ok(MetaPayload {
         file_name,
         file_size,
@@ -986,6 +998,7 @@ pub fn parse_meta_payload(payload: &[u8]) -> OptransResult<MetaPayload> {
         fec_m,
         fec_groups,
         fec_shard_size,
+        protocol_version,
     })
 }
 

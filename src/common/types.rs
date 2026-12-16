@@ -233,6 +233,12 @@ pub fn decode_parity_block_index(block_index: u32) -> (u16, u16) {
     )
 }
 
+/// 元数据协议当前版本。
+///
+/// v1 起 FEC 组采用交叉映射分组（连续块分散到不同组）；旧版（缺失该字段）
+/// 解析为 0，接收端按连续区间分组恢复，保证向后兼容。
+pub const META_PROTOCOL_VERSION: u16 = 1;
+
 /// 元数据帧载荷（RS 编码前的原始数据）
 #[derive(Debug, Clone)]
 pub struct MetaPayload {
@@ -252,6 +258,8 @@ pub struct MetaPayload {
     pub fec_groups: u32,
     /// FEC 分片字节长度（所有数据/校验分片等长，仅最后一块数据补零）
     pub fec_shard_size: u32,
+    /// 元数据协议版本（0 = 旧版连续区间分组，≥1 = 交叉映射分组）
+    pub protocol_version: u16,
 }
 
 impl MetaPayload {
