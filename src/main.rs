@@ -9,6 +9,7 @@ use optrans::common::error::OptransResult;
 fn main() -> OptransResult<()> {
     // 统一日志：时间戳 + 规范格式 + 覆盖写 optrans.log（OPTRANS_LOG=debug 可提升级别）
     optrans::logging::init();
+    info!("optrans v{}", env!("CARGO_PKG_VERSION"));
     // 声明进程 DPI 感知，使截屏/尺寸返回物理像素而非逻辑像素。
     // 失败时几何换算会错位（表现为接收端永远解不出帧），必须告警。
     if !optrans::platform::set_process_dpi_aware() {

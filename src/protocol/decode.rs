@@ -63,27 +63,68 @@ pub fn decode_payload_raw(
     })
 }
 
-/// 0.29 阈值标定：把实测电平聚类后拟合线性映射
+/// 0.29 阈值标定：生成若干组候选阈值
 ///
-/// 旧路径的 k-means 在控制帧这种小样本（几十个模块）下会把相邻电平合并；
-/// 而按分位数直接缩放又会在最高电平样本稀少时把整条轴压偏。这里先把
-/// 采样值按间隙聚成若干电平簇，再把簇心回归到「理想等距电平」上，
-/// 缺失的电平由回归线补出，阈值取相邻电平中点。
-fn fitted_thresholds(values: &[u8], levels: u32, ideal: &[u8]) -> Vec<u8> {
+/// 视频压缩/色彩管理（gamma、Display P3→DeviceRGB）会让电平间距不再等距
+/// （gamma 1.5 下最低两级 0/36 被压到 0/13）。旧实现把簇心按「理想等距位置」
+/// 编号再线性回归，编号错位后阈值整体偏移，控制帧魔数直接错乱。
+///
+/// 这里给出两组候选，由控制帧 CRC 裁决：
+/// 1. 一维 k-means 精确划分成 lv 个连续簇，取相邻实测簇心中点（不依赖线性）；
+/// 2. 间隙聚类 + 理想等距回归（小载荷缺电平时的正确解，如 12 字节控制帧只
+///    采样 32 个模块，某些电平根本未出现，k-means 强行分成 lv 簇会劈裂真簇）。
+fn threshold_candidates(values: &[u8], levels: u32, ideal: &[u8]) -> Vec<Vec<u8>> {
     let lv = levels as usize;
     if lv < 2 || values.is_empty() {
-        return ideal.to_vec();
+        return vec![ideal.to_vec()];
     }
     let mut counts = [0u32; 256];
     for &v in values {
         counts[v as usize] += 1;
     }
-    // 按间隙聚类（间隙阈值随电平密度调整）
+    let pts: Vec<(f64, f64)> = (0..256usize)
+        .filter(|&v| counts[v] > 0)
+        .map(|v| (v as f64, counts[v] as f64))
+        .collect();
+
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let push = |t: Vec<u8>, out: &mut Vec<Vec<u8>>| {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    };
+
+    if pts.len() >= lv {
+        let means = kmeans_1d_means(&pts, lv);
+        if let Some(means) = means {
+            let t: Vec<u8> = (0..lv - 1)
+                .map(|i| ((means[i] + means[i + 1]) / 2.0).round().clamp(0.0, 255.0) as u8)
+                .collect();
+            push(t, &mut out);
+        }
+    }
+    if let Some(t) = linear_fitted_thresholds(&counts, lv) {
+        push(t, &mut out);
+    }
+    push(ideal.to_vec(), &mut out);
+    out
+}
+
+/// 单组阈值（数据帧路径）：优先 k-means，其次线性回归，最后理想阈值
+fn fitted_thresholds(values: &[u8], levels: u32, ideal: &[u8]) -> Vec<u8> {
+    threshold_candidates(values, levels, ideal)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| ideal.to_vec())
+}
+
+/// 间隙聚类 + 理想等距回归（缺电平场景用）：簇心 → 最近电平序号，
+/// 加权最小二乘拟合 (序号, 电平值)，阈值取相邻电平中点
+fn linear_fitted_thresholds(counts: &[u32; 256], lv: usize) -> Option<Vec<u8>> {
     let max_gap = ((255.0 / (lv - 1) as f64) * 0.35).max(3.0);
     let mut clusters: Vec<(f64, f64)> = Vec::new(); // (加权和, 权重)
     let mut prev: Option<usize> = None;
-    for v in 0..256usize {
-        let n = counts[v];
+    for (v, &n) in counts.iter().enumerate() {
         if n == 0 {
             continue;
         }
@@ -95,8 +136,6 @@ fn fitted_thresholds(values: &[u8], levels: u32, ideal: &[u8]) -> Vec<u8> {
         c.1 += n as f64;
         prev = Some(v);
     }
-
-    // 簇心 → 最近电平序号，并用加权最小二乘拟合 (序号, 电平值)
     let mut used = vec![false; lv];
     let mut sum_x = 0.0;
     let mut sum_y = 0.0;
@@ -122,25 +161,85 @@ fn fitted_thresholds(values: &[u8], levels: u32, ideal: &[u8]) -> Vec<u8> {
         n += weight;
     }
     if n < 2.0 {
-        return ideal.to_vec();
+        return None;
     }
     let mean_x = sum_x / n;
     let mean_y = sum_y / n;
     let var = sum_xx / n - mean_x * mean_x;
     if var <= f64::EPSILON {
-        return ideal.to_vec();
+        return None;
     }
     let slope = (sum_xy / n - mean_x * mean_y) / var;
     let intercept = mean_y - slope * mean_x;
     if !slope.is_finite() || !intercept.is_finite() || slope <= 1.0 {
-        return ideal.to_vec();
+        return None;
     }
-    (0..lv - 1)
-        .map(|i| {
-            let v = intercept + slope * (i as f64 + 0.5);
-            v.round().clamp(0.0, 255.0) as u8
-        })
-        .collect()
+    Some(
+        (0..lv - 1)
+            .map(|i| {
+                let v = intercept + slope * (i as f64 + 0.5);
+                v.round().clamp(0.0, 255.0) as u8
+            })
+            .collect(),
+    )
+}
+
+/// 一维加权 k-means 精确划分（动态规划）：把有序灰度点分成 k 个连续簇，
+/// 最小化簇内平方误差，返回各簇加权均值（升序）。
+fn kmeans_1d_means(pts: &[(f64, f64)], k: usize) -> Option<Vec<f64>> {
+    let m = pts.len();
+    if k == 0 || m < k {
+        return None;
+    }
+    let mut pw = vec![0.0f64; m + 1];
+    let mut pwx = vec![0.0f64; m + 1];
+    let mut pwx2 = vec![0.0f64; m + 1];
+    for (i, &(x, w)) in pts.iter().enumerate() {
+        pw[i + 1] = pw[i] + w;
+        pwx[i + 1] = pwx[i] + w * x;
+        pwx2[i + 1] = pwx2[i] + w * x * x;
+    }
+    let cost = |j: usize, i: usize| -> f64 {
+        let w = pw[i] - pw[j];
+        if w <= 0.0 {
+            return 0.0;
+        }
+        let sx = pwx[i] - pwx[j];
+        let sx2 = pwx2[i] - pwx2[j];
+        (sx2 - sx * sx / w).max(0.0)
+    };
+    let mut dp = vec![vec![f64::INFINITY; m + 1]; k + 1];
+    let mut prev = vec![vec![0usize; m + 1]; k + 1];
+    dp[0][0] = 0.0;
+    for g in 1..=k {
+        for i in g..=m {
+            for j in (g - 1)..i {
+                let c = dp[g - 1][j] + cost(j, i);
+                if c < dp[g][i] {
+                    dp[g][i] = c;
+                    prev[g][i] = j;
+                }
+            }
+        }
+    }
+    if !dp[k][m].is_finite() {
+        return None;
+    }
+    let mut bounds = vec![0usize; k + 1];
+    bounds[k] = m;
+    for g in (1..=k).rev() {
+        bounds[g - 1] = prev[g][bounds[g]];
+    }
+    let mut means = Vec::with_capacity(k);
+    for g in 0..k {
+        let (j, i) = (bounds[g], bounds[g + 1]);
+        let w = pw[i] - pw[j];
+        if w <= 0.0 {
+            return None;
+        }
+        means.push((pwx[i] - pwx[j]) / w);
+    }
+    Some(means)
 }
 
 /// 用格式信息校正几何；失败返回 `None`
@@ -222,13 +321,15 @@ fn decode_control_payload(
             if slice.len() < modules_per_copy {
                 continue;
             }
-            let thresholds = fitted_thresholds(&slice, GUIDE_GRAY_LEVELS, &config.thresholds);
-            let decoded =
-                extract::decode_gray_n(&slice, GUIDE_GRAY_LEVELS, &thresholds, payload_len);
-            let payload = mask::apply_mask(&decoded);
-            match ControlFrame::parse(&payload) {
-                Ok(cf) => return Ok(cf),
-                Err(e) => best_err = Some(e),
+            let candidates = threshold_candidates(&slice, GUIDE_GRAY_LEVELS, &config.thresholds);
+            for thresholds in &candidates {
+                let decoded =
+                    extract::decode_gray_n(&slice, GUIDE_GRAY_LEVELS, thresholds, payload_len);
+                let payload = mask::apply_mask(&decoded);
+                match ControlFrame::parse(&payload) {
+                    Ok(cf) => return Ok(cf),
+                    Err(e) => best_err = Some(e),
+                }
             }
         }
     }
@@ -258,6 +359,39 @@ pub fn decode_control(
         )));
     }
 
+    // 格式信息把 modules_w 修正后，modules_h 的定位估计通常存在同比例误差
+    // （gamma/缩放/阈值偏差会同时放大两个方向的模块尺寸估计）。按宽度修正
+    // 比例折算 h 初值，再在其两侧扫描，避免固定 ±6 漏掉真值。
+    let w_ratio = if loc.modules_w > 7 && geo.modules_w != loc.modules_w {
+        (geo.modules_w as f64 - 7.0) / (loc.modules_w as f64 - 7.0)
+    } else {
+        1.0
+    };
+    let base_h = if (w_ratio - 1.0).abs() > 0.005 {
+        (7.0 + (geo.modules_h as f64 - 7.0) * w_ratio).round() as i32
+    } else {
+        geo.modules_h as i32
+    };
+    const H_SCAN: i32 = 10;
+    let mut h_cands: Vec<u32> = Vec::new();
+    let push_h = |v: i32, out: &mut Vec<u32>| {
+        if v >= 14 && !out.contains(&(v as u32)) {
+            out.push(v as u32);
+        }
+    };
+    push_h(base_h, &mut h_cands);
+    for delta in 1..=H_SCAN {
+        push_h(base_h + delta, &mut h_cands);
+        push_h(base_h - delta, &mut h_cands);
+    }
+    if base_h != geo.modules_h as i32 {
+        push_h(geo.modules_h as i32, &mut h_cands);
+        for delta in 1..=H_SCAN {
+            push_h(geo.modules_h as i32 + delta, &mut h_cands);
+            push_h(geo.modules_h as i32 - delta, &mut h_cands);
+        }
+    }
+
     let mut best_err = None;
     // 先原位置扫 modules_h；全部失败再按 3×3 网格平移重试
     for (dx, dy) in [
@@ -272,23 +406,11 @@ pub fn decode_control(
         (-1, 1),
     ] {
         let shifted = shift_loc(&geo, dx, dy);
-        for delta in 0..=6i32 {
-            for sign in [0i32, 1, -1] {
-                if delta == 0 && sign != 0 {
-                    continue;
-                }
-                let cand_h = shifted.modules_h as i32 + sign * delta;
-                if cand_h < 14 {
-                    continue;
-                }
-                let cand = base::with_geometry(&shifted, shifted.modules_w, cand_h as u32);
-                match decode_control_payload(pixels, img_width, img_height, &cand, payload_len) {
-                    Ok(cf) => return Ok(cf),
-                    Err(e) => best_err = Some(e),
-                }
-                if delta == 0 {
-                    break;
-                }
+        for &cand_h in &h_cands {
+            let cand = base::with_geometry(&shifted, shifted.modules_w, cand_h);
+            match decode_control_payload(pixels, img_width, img_height, &cand, payload_len) {
+                Ok(cf) => return Ok(cf),
+                Err(e) => best_err = Some(e),
             }
         }
     }

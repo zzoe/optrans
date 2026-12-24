@@ -171,6 +171,37 @@ fn control_frame_survives_upscale_and_blur() {
 }
 
 #[test]
+fn control_frame_survives_gamma_distortion() {
+    // 真实场景：屏幕截屏经色彩管理/视频 gamma 转换后，8 级灰度不再等距
+    // （低电平被压紧），旧阈值拟合按理想等距位置给簇编号会错位，控制帧
+    // 魔数整体错乱。判界必须取相邻实测簇心中点。
+    let area = (600, 480);
+    let cf = ControlFrame::new(
+        Phase::Handshake,
+        (0..109u8).map(|i| i.wrapping_mul(13)).collect(),
+    );
+    let pixels = render_control(&cf, 1, area).unwrap();
+    let geo = guide_geometry(area).unwrap();
+    let (fw, fh) = geo.frame_px();
+    let (sw, sh) = ((fw as f64 * 1.65) as usize, (fh as f64 * 1.65) as usize);
+    for gamma in [0.6f64, 1.5] {
+        let mut scaled = scale_nearest(&pixels, fw as usize, fh as usize, sw, sh);
+        for c in scaled.chunks_exact_mut(4) {
+            for k in 0..3 {
+                let v = c[k] as f64 / 255.0;
+                c[k] = (255.0 * v.powf(gamma)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        let (cw, ch) = (1200, 1000);
+        let mut canvas = compose(&scaled, sw, sh, cw, ch, (cw - sw) / 2, (ch - sh) / 2);
+        box_blur(&mut canvas, cw, ch);
+        add_noise(&mut canvas, 4);
+        let parsed = find_control(&canvas, cw as i32, ch as i32).expect("gamma 畸变后未解出控制帧");
+        assert_eq!(parsed, cf, "gamma={gamma}");
+    }
+}
+
+#[test]
 fn data_frame_tiles_survive_screenshot_noise() {
     let area = (600, 480);
     let params = Params::new(4, 8);
