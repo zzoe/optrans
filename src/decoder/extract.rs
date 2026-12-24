@@ -176,6 +176,32 @@ pub fn extract_data_modules(
     payload_bits: usize,
     encoding_mode: &EncodingMode,
 ) -> Vec<u8> {
+    extract_data_modules_range(
+        pixels,
+        img_width,
+        img_height,
+        loc,
+        0,
+        payload_bits,
+        encoding_mode,
+        true,
+    )
+}
+
+/// 按数据模块序号区间提取（从第 `start_module` 个数据模块起取 `count` 个）
+///
+/// 0.29 控制帧把单份载荷在数据区循环铺满，接收端用本函数均匀抽取多份拷贝，
+/// 局部损伤（顶部边缘/压缩块）不会让所有尝试一起失败。
+pub fn extract_data_modules_range(
+    pixels: &[u8],
+    img_width: i32,
+    img_height: i32,
+    loc: &FrameLocation,
+    start_module: usize,
+    count: usize,
+    encoding_mode: &EncodingMode,
+    skip_quiet: bool,
+) -> Vec<u8> {
     let n_w = loc.modules_w as usize;
     let n_h = loc.modules_h as usize;
     let s = 7usize;
@@ -189,7 +215,9 @@ pub fn extract_data_modules(
     let affine = AffineTransform::from_location(loc, loc.module_pixels);
     let module_size = mean_module_size(loc);
 
-    let mut values = Vec::with_capacity(payload_bits);
+    let end_module = start_module.saturating_add(count);
+    let mut values = Vec::with_capacity(count);
+    let mut data_idx: usize = 0;
 
     for row in 0..n_h {
         for col in 0..n_w {
@@ -201,25 +229,32 @@ pub fn extract_data_modules(
             if row >= n_h - 2 && col >= s && col < n_w - s {
                 continue;
             }
-
-            if values.len() >= payload_bits {
-                break;
+            // 跳过 finder 静区（渲染端留白，不承载数据）
+            if skip_quiet
+                && crate::encoder::pattern::is_quiet_module(
+                    col as u32, row as u32, n_w as u32, n_h as u32,
+                )
+            {
+                continue;
             }
 
-            let module_val = sample_module_with_affine(
-                pixels,
-                img_width,
-                img_height,
-                &affine,
-                col,
-                row,
-                encoding_mode,
-                module_size,
-            );
-            values.push(module_val);
-        }
-        if values.len() >= payload_bits {
-            break;
+            if data_idx >= end_module {
+                return values;
+            }
+            if data_idx >= start_module {
+                let module_val = sample_module_with_affine(
+                    pixels,
+                    img_width,
+                    img_height,
+                    &affine,
+                    col,
+                    row,
+                    encoding_mode,
+                    module_size,
+                );
+                values.push(module_val);
+            }
+            data_idx += 1;
         }
     }
 

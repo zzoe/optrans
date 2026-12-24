@@ -55,6 +55,38 @@ pub fn is_finder_module(col: u32, row: u32, n_w: u32, n_h: u32) -> bool {
     false
 }
 
+/// 判断模块坐标是否位于 finder 静区（finder 外围 1 模块）
+///
+/// 0.29 起数据模块会铺满整个数据区（控制帧循环重复），若 finder 紧邻模块
+/// 也填数据，随机灰度会破坏定位检测的 1:1:3:1:1 游程边界，实测使
+/// modules_w 估计偏差十余个模块。这里给每个 finder 留 1 模块白色静区，
+/// 与 QR 码一致；静区不承载数据，渲染与提取两端使用同一判定。
+pub fn is_quiet_module(col: u32, row: u32, n_w: u32, n_h: u32) -> bool {
+    let s = 7u32;
+    let q = s + 1; // 8
+    if n_w <= q || n_h <= q {
+        return false;
+    }
+    // 左上、右上、左下各 8×8 区域的外围（排除 7×7 finder 本体）
+    if col < q && row < q && !(col < s && row < s) {
+        return true;
+    }
+    if col >= n_w - q && row < q && !(col >= n_w - s && row < s) {
+        return true;
+    }
+    if col < q && row >= n_h - q && !(col < s && row >= n_h - s) {
+        return true;
+    }
+    false
+}
+
+/// 判断模块坐标是否为数据模块（排除 finder、格式区、静区）
+pub fn is_data_module(col: u32, row: u32, n_w: u32, n_h: u32) -> bool {
+    !is_finder_module(col, row, n_w, n_h)
+        && !is_format_module(col, row, n_w, n_h)
+        && !is_quiet_module(col, row, n_w, n_h)
+}
+
 /// 判断模块坐标是否位于格式信息区
 ///
 /// 格式信息区：模块行 n_h-2 和 n_h-1（帧底部最后两行）

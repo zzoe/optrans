@@ -311,11 +311,15 @@ pub fn locate_frame(pixels: &[u8], width: i32, height: i32) -> Option<FrameLocat
     let verified: Vec<FinderCandidate> = candidates
         .into_iter()
         .filter_map(|mut fp| {
-            verify_finder_vertical(pixels, w, h, &fp).map(|(v_ms, v_ms_alt, center_y)| {
+            verify_finder_vertical(pixels, w, h, &fp).and_then(|(v_ms, v_ms_alt, center_y)| {
                 fp.v_module_size = v_ms;
                 fp.v_module_size_alt = v_ms_alt;
                 fp.center_y = center_y;
-                fp
+                if finder_template_ok(pixels, w, h, &fp) {
+                    Some(fp)
+                } else {
+                    None
+                }
             })
         })
         .collect();
@@ -344,6 +348,50 @@ struct FinderCandidate {
     /// 备选垂直模块尺寸（另一种估计；非整数缩放下单一估计有量化偏差，
     /// 备选值生成第二候选，由格式信息 CRC 裁决）
     v_module_size_alt: f64,
+}
+
+/// 检查候选 finder 的 7×7 模板匹配度
+///
+/// 0.29 数据区铺满灰度数据后，全屏扫描会从随机灰度中检出大量伪
+/// 1:1:3:1:1 游程（verified 可达数千）。它们按 module_size 降序排在真
+/// finder 前，会吃光三角搜索预算，把真三角挤出结果。真 finder 的 7×7
+/// 模板（黑框 / 白环 / 3×3 黑心）完整，伪候选只是随机游程；采样 49 个
+/// 模块中心要求 ≥80% 匹配即可滤掉绝大多数伪候选。
+fn finder_template_ok(pixels: &[u8], w: usize, h: usize, fp: &FinderCandidate) -> bool {
+    let ms_x = fp.module_size;
+    let ms_y = if fp.v_module_size > 0.5 {
+        fp.v_module_size
+    } else {
+        ms_x
+    };
+    if ms_x < 1.0 || ms_y < 1.0 {
+        return false;
+    }
+    let pattern = crate::encoder::pattern::generate_finder_pattern();
+    let mut matched = 0usize;
+    let mut total = 0usize;
+    for row in 0..7i32 {
+        for col in 0..7i32 {
+            let px = fp.center_x + (col as f64 - 3.0) * ms_x;
+            let py = fp.center_y + (row as f64 - 3.0) * ms_y;
+            let xi = px.round() as i32;
+            let yi = py.round() as i32;
+            if xi < 0 || yi < 0 || xi >= w as i32 || yi >= h as i32 {
+                continue;
+            }
+            let idx = (yi as usize * w + xi as usize) * 4;
+            if idx + 2 >= pixels.len() {
+                continue;
+            }
+            let is_black = pixel_luminance(pixels, idx) < 128;
+            let expect_black = pattern[row as usize][col as usize] == 1;
+            total += 1;
+            if is_black == expect_black {
+                matched += 1;
+            }
+        }
+    }
+    total >= 40 && matched * 10 >= total * 8
 }
 
 /// 将像素值转为灰度（用于黑白判断）
@@ -1021,11 +1069,15 @@ pub fn locate_frame_with_diag(
     let verified: Vec<FinderCandidate> = candidates
         .into_iter()
         .filter_map(|mut fp| {
-            verify_finder_vertical(pixels, w, h, &fp).map(|(v_ms, v_ms_alt, center_y)| {
+            verify_finder_vertical(pixels, w, h, &fp).and_then(|(v_ms, v_ms_alt, center_y)| {
                 fp.v_module_size = v_ms;
                 fp.v_module_size_alt = v_ms_alt;
                 fp.center_y = center_y;
-                fp
+                if finder_template_ok(pixels, w, h, &fp) {
+                    Some(fp)
+                } else {
+                    None
+                }
             })
         })
         .collect();
@@ -1084,11 +1136,15 @@ pub fn locate_frame_all_with_stats(
     let verified: Vec<FinderCandidate> = candidates
         .into_iter()
         .filter_map(|mut fp| {
-            verify_finder_vertical(pixels, w, h, &fp).map(|(v_ms, v_ms_alt, center_y)| {
+            verify_finder_vertical(pixels, w, h, &fp).and_then(|(v_ms, v_ms_alt, center_y)| {
                 fp.v_module_size = v_ms;
                 fp.v_module_size_alt = v_ms_alt;
                 fp.center_y = center_y;
-                fp
+                if finder_template_ok(pixels, w, h, &fp) {
+                    Some(fp)
+                } else {
+                    None
+                }
             })
         })
         .collect();
@@ -1124,11 +1180,15 @@ pub fn locate_frame_all(pixels: &[u8], width: i32, height: i32) -> Vec<FrameLoca
     let verified: Vec<FinderCandidate> = candidates
         .into_iter()
         .filter_map(|mut fp| {
-            verify_finder_vertical(pixels, w, h, &fp).map(|(v_ms, v_ms_alt, center_y)| {
+            verify_finder_vertical(pixels, w, h, &fp).and_then(|(v_ms, v_ms_alt, center_y)| {
                 fp.v_module_size = v_ms;
                 fp.v_module_size_alt = v_ms_alt;
                 fp.center_y = center_y;
-                fp
+                if finder_template_ok(pixels, w, h, &fp) {
+                    Some(fp)
+                } else {
+                    None
+                }
             })
         })
         .collect();

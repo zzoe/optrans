@@ -351,10 +351,10 @@ pub fn decode_format_info_with_geometry(
 ) -> Option<(FormatInfo, FrameLocation)> {
     match decode_format_info(pixels, img_width, img_height, loc) {
         Ok(info) => return Some((info, loc.clone())),
-        // 空白区域（全黑/全白）无论 modules_w 怎么调都是空白，搜索纯属浪费。
-        // 实测高噪声桌面下单次扫描有上百个此类候选，几何搜索可占 90% 扫描耗时，
-        // 而 Meta 帧仅在屏 100ms——扫描慢了直接错过真帧。
-        Err(e) if is_blank_region_error(&e) => return None,
+        // 注意：不能按「假帧/空白」错误直接放弃搜索。0.29 控制帧数据极少，
+        // 帧图案大面积留白；modules_w 估计偏差（非整数缩放时可达数十模块）
+        // 会让格式区采样整体落进空白区，报出「假帧」——此时真实候选仍在，
+        // 只是几何需要搜索修正。下面仍用 `modules_w < 100` 过滤掉小候选。
         Err(_) => {}
     }
     // 过小候选不可能是真帧（真实传输帧 ≥100 模块宽），无精修价值
@@ -375,11 +375,6 @@ pub fn decode_format_info_with_geometry(
         }
     }
     None
-}
-
-/// 是否为「空白区域」类错误（全黑/全白采样），此类失败调几何无用
-fn is_blank_region_error(e: &OptransError) -> bool {
-    matches!(e, OptransError::InvalidFormatInfo(m) if m.starts_with("假帧"))
 }
 
 /// 廉价格式信息解码（无降级重试），供几何搜索批量裁决使用
@@ -428,6 +423,12 @@ pub(crate) fn with_geometry(loc: &FrameLocation, modules_w: u32, modules_h: u32)
         modules_h,
         module_pixels: loc.module_pixels,
     }
+}
+
+/// 是否为「空白区域」类错误（全黑/全白采样）
+#[cfg(test)]
+fn is_blank_region_error(e: &OptransError) -> bool {
+    matches!(e, OptransError::InvalidFormatInfo(m) if m.starts_with("假帧"))
 }
 
 /// 触发几何精修的最小载荷字节数

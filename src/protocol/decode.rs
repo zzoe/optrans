@@ -153,6 +153,88 @@ fn corrected_geometry(
     base::decode_format_info_with_geometry(pixels, img_width, img_height, loc)
 }
 
+/// 采样网格平移：非整数缩放 + 视频压缩会让模块中心估计偏 ~1px，
+/// 边界模块采到相邻色导致个别比特翻转（控制帧无 RS，1 bit 错即失败）。
+fn shift_loc(loc: &FrameLocation, dx: i32, dy: i32) -> FrameLocation {
+    let mut out = loc.clone();
+    let (dx, dy) = (dx as f64, dy as f64);
+    out.tl.center_x += dx;
+    out.tl.center_y += dy;
+    out.tr.center_x += dx;
+    out.tr.center_y += dy;
+    out.bl.center_x += dx;
+    out.bl.center_y += dy;
+    out
+}
+
+/// 控制帧解码最多尝试的拷贝份数（数据区按单份模块序列循环铺满）
+const MAX_CONTROL_COPIES: usize = 8;
+
+/// 解码控制帧载荷：数据区是单份 payload 循环铺满（空间冗余），
+/// 逐份解码并用控制帧 CRC 校验，任一份通过即返回。
+fn decode_control_payload(
+    pixels: &[u8],
+    img_width: i32,
+    img_height: i32,
+    loc: &FrameLocation,
+    payload_len: usize,
+) -> OptransResult<ControlFrame> {
+    let config = GrayEncodingConfig::new(GUIDE_GRAY_LEVELS)?;
+    let bits = config.bits_per_module() as usize;
+    let modules_per_copy = (payload_len * 8).div_ceil(bits).max(1);
+    let n_w = loc.modules_w as usize;
+    let n_h = loc.modules_h as usize;
+    let mode = EncodingMode::Gray(GUIDE_GRAY_LEVELS);
+    let mut best_err = None;
+    // 先按新版布局（排除 finder 静区）解码；全部失败再按旧版布局
+    // （静区也承载数据，兼容 0.29.0-beta.1 的稀疏帧）重试。
+    for (skip_quiet, data_modules) in [
+        (true, crate::encoder::render::data_module_count(n_w, n_h)),
+        (
+            false,
+            crate::encoder::render::legacy_data_module_count(n_w, n_h),
+        ),
+    ] {
+        let total_copies = data_modules / modules_per_copy;
+        if total_copies == 0 {
+            continue;
+        }
+        let tries = total_copies.min(MAX_CONTROL_COPIES);
+        for k in 0..tries {
+            // 均匀分布取样：首份在帧顶、末份在帧底（避开格式区），
+            // 局部损伤（顶部边缘/压缩块）不会让所有拷贝一起失败。
+            let copy_idx = if tries == 1 {
+                0
+            } else {
+                k * (total_copies - 1) / (tries - 1)
+            };
+            let start = copy_idx * modules_per_copy;
+            let slice = extract::extract_data_modules_range(
+                pixels,
+                img_width,
+                img_height,
+                loc,
+                start,
+                modules_per_copy,
+                &mode,
+                skip_quiet,
+            );
+            if slice.len() < modules_per_copy {
+                continue;
+            }
+            let thresholds = fitted_thresholds(&slice, GUIDE_GRAY_LEVELS, &config.thresholds);
+            let decoded =
+                extract::decode_gray_n(&slice, GUIDE_GRAY_LEVELS, &thresholds, payload_len);
+            let payload = mask::apply_mask(&decoded);
+            match ControlFrame::parse(&payload) {
+                Ok(cf) => return Ok(cf),
+                Err(e) => best_err = Some(e),
+            }
+        }
+    }
+    Err(best_err.unwrap_or_else(|| OptransError::FrameDecode("控制帧解码失败".to_string())))
+}
+
 /// 解码控制帧
 pub fn decode_control(
     pixels: &[u8],
@@ -177,31 +259,36 @@ pub fn decode_control(
     }
 
     let mut best_err = None;
-    for delta in 0..=6i32 {
-        for sign in [0i32, 1, -1] {
-            if delta == 0 && sign != 0 {
-                continue;
-            }
-            let cand_h = geo.modules_h as i32 + sign * delta;
-            if cand_h < 14 {
-                continue;
-            }
-            let cand = base::with_geometry(&geo, geo.modules_w, cand_h as u32);
-            match decode_payload_raw(
-                pixels,
-                img_width,
-                img_height,
-                &cand,
-                payload_len,
-                GUIDE_GRAY_LEVELS,
-            )
-            .and_then(|raw| ControlFrame::parse(&raw.payload))
-            {
-                Ok(cf) => return Ok(cf),
-                Err(e) => best_err = Some(e),
-            }
-            if delta == 0 {
-                break;
+    // 先原位置扫 modules_h；全部失败再按 3×3 网格平移重试
+    for (dx, dy) in [
+        (0i32, 0i32),
+        (-1, -1),
+        (-1, 0),
+        (0, -1),
+        (1, 0),
+        (0, 1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+    ] {
+        let shifted = shift_loc(&geo, dx, dy);
+        for delta in 0..=6i32 {
+            for sign in [0i32, 1, -1] {
+                if delta == 0 && sign != 0 {
+                    continue;
+                }
+                let cand_h = shifted.modules_h as i32 + sign * delta;
+                if cand_h < 14 {
+                    continue;
+                }
+                let cand = base::with_geometry(&shifted, shifted.modules_w, cand_h as u32);
+                match decode_control_payload(pixels, img_width, img_height, &cand, payload_len) {
+                    Ok(cf) => return Ok(cf),
+                    Err(e) => best_err = Some(e),
+                }
+                if delta == 0 {
+                    break;
+                }
             }
         }
     }
@@ -324,6 +411,51 @@ mod tests {
         let pixels = render_control(&cf, 7, area).unwrap();
         let geo = guide_geometry(area).unwrap();
         let (w, h) = geo.frame_px();
+        let loc = loc_for(area, 4, geo.modules_w, geo.modules_h);
+        let parsed = decode_control(&pixels, w as i32, h as i32, &loc).unwrap();
+        assert_eq!(parsed, cf);
+    }
+
+    #[test]
+    fn control_fills_data_area_and_survives_top_row_damage() {
+        let area = (800, 600);
+        let cf = ControlFrame::new(Phase::Handshake, vec![0x5Au8; 100]);
+        let mut pixels = render_control(&cf, 3, area).unwrap();
+        let geo = guide_geometry(area).unwrap();
+        let (w, h) = geo.frame_px();
+        let w = w as usize;
+        let h = h as usize;
+
+        // 中间区域不再是纯白：单份载荷循环铺满数据区
+        let mut non_white = 0usize;
+        let mut total = 0usize;
+        for y in (h / 4)..(h * 3 / 4) {
+            for x in (w / 4)..(w * 3 / 4) {
+                let i = (y * w + x) * 4;
+                total += 1;
+                if pixels[i] < 240 {
+                    non_white += 1;
+                }
+            }
+        }
+        assert!(
+            non_white * 10 > total,
+            "中间区域几乎全白: {}/{}",
+            non_white,
+            total
+        );
+
+        // 损坏顶部一行数据模块（不含两侧 finder），其余拷贝仍应解出
+        let mp = geo.module_pixels as usize;
+        let s = 7 * mp;
+        for y in 0..mp {
+            for x in s..(w - s) {
+                let i = (y * w + x) * 4;
+                pixels[i] = 255;
+                pixels[i + 1] = 255;
+                pixels[i + 2] = 255;
+            }
+        }
         let loc = loc_for(area, 4, geo.modules_w, geo.modules_h);
         let parsed = decode_control(&pixels, w as i32, h as i32, &loc).unwrap();
         assert_eq!(parsed, cf);

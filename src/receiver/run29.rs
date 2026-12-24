@@ -88,6 +88,7 @@ struct Receiver {
     window_start: Instant,
     last_progress: Instant,
     last_ready: Instant,
+    last_diag: Instant,
     blocks_since_save: u32,
     last_save: Instant,
     done: bool,
@@ -120,6 +121,7 @@ impl Receiver {
             window_start: now,
             last_progress: now,
             last_ready: now,
+            last_diag: now,
             blocks_since_save: 0,
             last_save: now,
             done: false,
@@ -157,11 +159,22 @@ impl Receiver {
 
     fn process_frame(&mut self, pixels: &[u8], w: i32, h: i32) -> OptransResult<()> {
         let locs = crate::decoder::locate::locate_frame_all_with_diag(pixels, w, h);
+        let mut diag_tried: Vec<String> = Vec::new();
         for (loc, _) in locs.iter().take(8) {
             // 控制帧优先（不受数据参数影响）
-            if let Ok(cf) = decode_control(pixels, w, h, loc) {
-                self.handle_control(&cf)?;
-                return Ok(());
+            match decode_control(pixels, w, h, loc) {
+                Ok(cf) => {
+                    self.handle_control(&cf)?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    if diag_tried.len() < 3 {
+                        diag_tried.push(format!(
+                            "w={} h={} ms={:.1}: {}",
+                            loc.modules_w, loc.modules_h, loc.tl.module_size, e
+                        ));
+                    }
+                }
             }
             // 数据帧：参数来自探测公告或提交
             if let Some((levels, symbol_wire)) = self.decode_params() {
@@ -172,6 +185,24 @@ impl Receiver {
                     }
                     _ => {}
                 }
+            }
+        }
+        // 等待期间的诊断（每 2s 一条），帮助区分「画面里没定位到候选」与「找到候选但解码失败」
+        if self.last_diag.elapsed() > Duration::from_millis(2000) {
+            self.last_diag = Instant::now();
+            if locs.is_empty() {
+                info!(
+                    "等待握手页：截屏 {}x{} 未找到 finder 候选（请确认发送端握手页完整显示在屏幕上）",
+                    w, h
+                );
+            } else {
+                info!(
+                    "等待握手页：截屏 {}x{}，候选 {} 个；{}",
+                    w,
+                    h,
+                    locs.len(),
+                    diag_tried.join(" | ")
+                );
             }
         }
         // 空闲时补发 READY（发送端可能仍在握手页循环）。
@@ -866,7 +897,7 @@ pub fn run_receive29(opts: ReceiveOptions) -> OptransResult<()> {
         warn!("反馈已关闭：发送端将无法确认就绪，传输不会开始");
     }
     let mut rx = Receiver::new(opts.clone());
-    info!("接收模式：等待画面中的 optrans 握手页…");
+    info!("接收模式：等待画面中的 optrans 握手页…（请确保发送端握手页完整显示在屏幕上）");
     if let Some(headless_warn) = capture_hint() {
         warn!("{}", headless_warn);
     }

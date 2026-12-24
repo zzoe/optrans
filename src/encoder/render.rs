@@ -7,7 +7,9 @@ use crate::common::constants::RGBA_CHANNELS;
 use crate::common::crc::crc16_xmodem;
 use crate::common::types::GrayEncodingConfig;
 use crate::encoder::frame::Frame;
-use crate::encoder::pattern::{generate_finder_pattern, is_finder_module, is_format_module};
+use crate::encoder::pattern::{
+    generate_finder_pattern, is_finder_module, is_format_module, is_quiet_module,
+};
 
 /// 格式信息打包字节数（104 bits → 13 bytes）
 const FORMAT_INFO_BYTES: usize = 13;
@@ -50,6 +52,92 @@ pub fn render_frame(
 ) -> Vec<u8> {
     let n_w = modules_w as usize;
     let n_h = modules_h as usize;
+    let data_gray_values = build_data_gray_sequence(&frame.encoded_payload, n_w, n_h, gray_config);
+    render_frame_with_data_gray(
+        frame,
+        module_pixels,
+        modules_w,
+        modules_h,
+        &data_gray_values,
+        enable_heartbeat,
+    )
+}
+
+/// 数据区重复铺满的渲染（0.29 控制帧）
+///
+/// 控制帧载荷只有 ~100 字节（约 300 个 3-bit 模块），而一帧数据区有数万
+/// 模块。旧渲染按行优先只填顶部一行、其余留白（255）：画面中间大片空白，
+/// 既没有空间冗余，又让格式区偏移采样落进纯白而误判「假帧」。
+/// 这里把单份 payload 的灰度模块序列在数据区循环铺满，中间区域全部利用；
+/// 接收端可按拷贝逐份解码，任一份通过控制帧 CRC 即可。
+pub fn render_frame_repeated(
+    frame: &Frame,
+    module_pixels: u32,
+    modules_w: u32,
+    modules_h: u32,
+    gray_config: &GrayEncodingConfig,
+) -> Vec<u8> {
+    let n_w = modules_w as usize;
+    let n_h = modules_h as usize;
+    let total = data_module_count(n_w, n_h);
+    let masked = crate::common::mask::apply_mask(&frame.encoded_payload);
+    let (one_copy, _) = encode_gray_n(&masked, gray_config);
+    let data_gray_values: Vec<u8> = if one_copy.is_empty() {
+        Vec::new()
+    } else {
+        (0..total).map(|i| one_copy[i % one_copy.len()]).collect()
+    };
+    render_frame_with_data_gray(
+        frame,
+        module_pixels,
+        modules_w,
+        modules_h,
+        &data_gray_values,
+        false,
+    )
+}
+
+/// 数据模块总数（排除 finder、格式区、finder 静区）
+pub fn data_module_count(n_w: usize, n_h: usize) -> usize {
+    let (nw, nh) = (n_w as u32, n_h as u32);
+    let mut count = 0usize;
+    for row in 0..nh {
+        for col in 0..nw {
+            if crate::encoder::pattern::is_data_module(col, row, nw, nh) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// 旧版数据模块总数（不排除 finder 静区，兼容 0.29.0-beta.1 稀疏帧）
+pub fn legacy_data_module_count(n_w: usize, n_h: usize) -> usize {
+    let (nw, nh) = (n_w as u32, n_h as u32);
+    let mut count = 0usize;
+    for row in 0..nh {
+        for col in 0..nw {
+            if !crate::encoder::pattern::is_finder_module(col, row, nw, nh)
+                && !crate::encoder::pattern::is_format_module(col, row, nw, nh)
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// 用给定的数据灰度序列渲染整帧（finder / 格式信息 / 数据 / 心跳）
+fn render_frame_with_data_gray(
+    frame: &Frame,
+    module_pixels: u32,
+    modules_w: u32,
+    modules_h: u32,
+    data_gray_values: &[u8],
+    enable_heartbeat: bool,
+) -> Vec<u8> {
+    let n_w = modules_w as usize;
+    let n_h = modules_h as usize;
     let mp = module_pixels as usize;
     let img_width = n_w * mp;
     let img_height = n_h * mp;
@@ -61,9 +149,6 @@ pub fn render_frame(
 
     // 预计算格式信息区填充比特
     let format_bits = encode_format_info_bits(&frame.format_info, modules_w);
-
-    // 预计算数据矩阵灰度值序列
-    let data_gray_values = build_data_gray_sequence(&frame.encoded_payload, n_w, n_h, gray_config);
 
     // 遍历每个模块坐标，填充像素
     let mut data_module_idx: usize = 0;
@@ -107,6 +192,9 @@ pub fn render_frame(
                     } else {
                         255u8
                     }
+                } else if is_quiet_module(module_col as u32, module_row as u32, n_w_u32, n_h_u32) {
+                    // finder 静区：恒为白色，不承载数据
+                    255u8
                 } else {
                     // 数据矩阵模块
                     if data_module_idx < data_gray_values.len() {
@@ -255,13 +343,7 @@ fn build_data_gray_sequence(
     n_h: usize,
     gray_config: &GrayEncodingConfig,
 ) -> Vec<u8> {
-    let total_modules = n_w * n_h;
-    let finder_modules = 3 * (7 * 7);
-    // M8: saturating 防小尺寸（n_w < 14）下溢，容量以 0 兜底
-    let format_modules = 2 * n_w.saturating_sub(14);
-    let max_data_modules = total_modules
-        .saturating_sub(finder_modules)
-        .saturating_sub(format_modules);
+    let max_data_modules = data_module_count(n_w, n_h);
 
     // 应用数据掩码（XOR），打散大片同色区域
     let masked_payload = crate::common::mask::apply_mask(encoded_payload);
@@ -582,6 +664,10 @@ mod tests {
                 }
                 // 跳过格式信息区（v0.24: 位于帧底部）
                 if row >= n_h_usize - 2 && col >= 7 && col < n_w_usize - 7 {
+                    continue;
+                }
+                // 跳过 finder 静区（不承载数据）
+                if crate::encoder::pattern::is_quiet_module(col as u32, row as u32, n_w, n_h) {
                     continue;
                 }
                 // 已取够

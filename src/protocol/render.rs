@@ -11,7 +11,7 @@ use crate::common::constants::{
 };
 use crate::common::error::{OptransError, OptransResult};
 use crate::common::types::GrayEncodingConfig;
-use crate::encoder::render::render_frame_default;
+use crate::encoder::render::{render_frame_default, render_frame_repeated};
 use crate::protocol::frame::{ControlFrame, build_control, build_data};
 use crate::protocol::probe::Params;
 use crate::protocol::{GUIDE_MODULE_PIXELS, MAX_CONTROL_BYTES};
@@ -110,13 +110,14 @@ pub fn render_control(
     }
     let frame = build_control(control, seq)?;
     let cfg = GrayEncodingConfig::new(GRAY_LEVELS_DEFAULT)?;
-    Ok(render_frame_default(
+    // 控制帧载荷很短，把单份数据模块序列在数据区循环铺满：
+    // 中间区域全部利用（不再大片留白），并形成空间冗余供接收端多份校验。
+    Ok(render_frame_repeated(
         &frame,
         geo.module_pixels,
         geo.modules_w,
         geo.modules_h,
         &cfg,
-        false,
     ))
 }
 

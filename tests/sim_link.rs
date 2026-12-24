@@ -128,6 +128,49 @@ fn control_frame_survives_fractional_scale() {
 }
 
 #[test]
+fn control_frame_survives_half_scale_sparse_frame() {
+    // 真实场景：远程桌面窗口把 1920x1080 缩到约一半显示，模块 ~2.1px，
+    // locate 的 modules_w 会偏 ~28 模块；握手帧数据极少、大面积留白，
+    // 格式区偏移采样落进空白会报「假帧」——必须继续做几何搜索。
+    let area = (1880, 1014);
+    let cf = ControlFrame::new(Phase::Handshake, vec![0x5Au8; 100]);
+    let pixels = render_control(&cf, 1, area).unwrap();
+    let geo = guide_geometry(area).unwrap();
+    let (fw, fh) = geo.frame_px();
+    let (sw, sh) = ((fw as f64 * 0.53) as usize, (fh as f64 * 0.53) as usize);
+    let scaled = scale_nearest(&pixels, fw as usize, fh as usize, sw, sh);
+    let (cw, ch) = (2560, 1600);
+    let mut canvas = compose(&scaled, sw, sh, cw, ch, (cw - sw) / 2, (ch - sh) / 2);
+    add_noise(&mut canvas, 2);
+
+    let parsed = find_control(&canvas, cw as i32, ch as i32).expect("半缩放后未解出控制帧");
+    assert_eq!(parsed, cf);
+}
+
+#[test]
+fn control_frame_survives_upscale_and_blur() {
+    // 真实场景：Horizon 窗口把帧放大 ~1.07x 显示在 Retina 屏，视频压缩带来
+    // 轻微模糊与噪声；非整数缩放使模块中心偏 ~1px，需靠采样网格平移重试。
+    let area = (1880, 1014);
+    let cf = ControlFrame::new(
+        Phase::Handshake,
+        (0..100u8).map(|i| i.wrapping_mul(37)).collect(),
+    );
+    let pixels = render_control(&cf, 1, area).unwrap();
+    let geo = guide_geometry(area).unwrap();
+    let (fw, fh) = geo.frame_px();
+    let (sw, sh) = ((fw as f64 * 1.07) as usize, (fh as f64 * 1.07) as usize);
+    let scaled = scale_nearest(&pixels, fw as usize, fh as usize, sw, sh);
+    let (cw, ch) = (2560, 1600);
+    let mut canvas = compose(&scaled, sw, sh, cw, ch, (cw - sw) / 2, (ch - sh) / 2);
+    box_blur(&mut canvas, cw, ch);
+    add_noise(&mut canvas, 6);
+
+    let parsed = find_control(&canvas, cw as i32, ch as i32).expect("放大+模糊后未解出控制帧");
+    assert_eq!(parsed, cf);
+}
+
+#[test]
 fn data_frame_tiles_survive_screenshot_noise() {
     let area = (600, 480);
     let params = Params::new(4, 8);
