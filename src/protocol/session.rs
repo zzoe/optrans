@@ -45,7 +45,7 @@ pub struct SendPlan {
 }
 
 /// 候选符号大小（RFC 上限 65535）
-pub const SYMBOL_SIZE_CANDIDATES: [u16; 4] = [8192, 16384, 32768, 65535];
+pub const SYMBOL_SIZE_CANDIDATES: [u16; 5] = [8192, 16384, 30720, 32768, 65535];
 
 /// 选择能放进一帧的最大候选符号（至少保留 1 个 tile 的空间）
 pub fn choose_symbol_size(frame_capacity: usize) -> u16 {

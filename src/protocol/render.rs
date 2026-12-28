@@ -136,9 +136,11 @@ pub fn render_data(
     }
     let geo = geometry(area_px, params.module_pixels as u32)?;
     let capacity = geo.payload_capacity(params.gray_levels as u32);
-    if payload.len() > capacity {
+    let encoded_len = crate::common::reed_solomon_utils::rs_encoded_size(payload.len());
+    if encoded_len > capacity {
         return Err(OptransError::InvalidArgument(format!(
-            "数据载荷超出帧容量: {} > {}",
+            "数据载荷经 RS 编码后超出帧容量: {}（原始 {}） > {}",
+            encoded_len,
             payload.len(),
             capacity
         )));

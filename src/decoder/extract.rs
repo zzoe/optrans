@@ -329,13 +329,15 @@ pub(crate) fn mean_module_size(loc: &FrameLocation) -> f64 {
 /// （19/255），而前面 11 块完全正确——典型的逐模块随机误判。
 ///
 /// 窗口必须完全落在模块内，否则相邻模块的极值会污染均值（权重 1/n²，
-/// 影响远大于噪声）。中心取整误差 0.5px + 半宽 n/2，要求 m ≥ n + 1：
-/// - m ≥ 7px → 5×5（σ 降 5 倍）
-/// - m ≥ 5px → 3×3（σ 降 3 倍）
+/// 影响远大于噪声）。中心取整误差 0.5px + 仿射漂移 0.5px + 视频模糊 1px +
+/// 半宽 n/2，要求 m ≥ n + 4（留足边缘余量，数据帧 32KB 单 tile CRC 对
+/// 个别模块越界极其敏感）：
+/// - m ≥ 9px → 5×5（σ 降 5 倍）
+/// - m ≥ 5px → 3×3（σ 降 3 倍；实测 8px 模块用 5×5 在模糊+gamma 下越界）
 /// - m ≥ 4px → 2×2（σ 降 2 倍，偶数窗口向右下偏半像素仍在模块内）
 /// - m < 4px → 单点
 pub(crate) fn gray_sample_window(module_size: f64) -> i32 {
-    if module_size >= 7.0 {
+    if module_size >= 9.0 {
         5
     } else if module_size >= 5.0 {
         3

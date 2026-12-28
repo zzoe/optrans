@@ -5,7 +5,8 @@
 //! 与 0.28 的区别：
 //! - 不盲发：先循环显示握手页，收到接收端 READY 后才进入探测；
 //! - 参数由探测（有限候选）决定，失败回退引导参数 4px/8 级；
-//! - 数据可靠性由 RaptorQ + 每 tile CRC 承担，帧内不再 RS；
+//! - 数据帧 tile 走 RS(255,217) 帧内纠错（0.28 验证过 8 级灰度可稳定纠错），
+//!   再叠加 RaptorQ + 每 tile CRC；
 //! - 反馈走独立剪贴板前缀 `OPTRANS-FB29:`。
 
 use std::path::PathBuf;
@@ -74,6 +75,7 @@ mod imp {
     use crate::common::constants::{FRAME_MARGIN_PX_DEFAULT, GRAY_LEVELS_DEFAULT};
     use crate::common::error::{OptransError, OptransResult};
     use crate::common::raptor;
+    use crate::common::reed_solomon_utils::{rs_encoded_size, rs_payload_capacity};
     use crate::platform::feedback_channel::ClipboardChannel;
     use crate::platform::win32::helpers::DisplayGuard;
     use crate::platform::win32::window::SenderWindow;
@@ -564,8 +566,9 @@ mod imp {
                 return Ok(true);
             }
             let cap = params_capacity(self.area, self.params);
+            let raw_cap = rs_payload_capacity(cap);
             let wire = self.symbol_size as usize + 4;
-            let per = ((cap.saturating_sub(TILE_HEADER_LEN)) / wire).clamp(1, 255);
+            let per = ((raw_cap.saturating_sub(TILE_HEADER_LEN)) / wire).clamp(1, 255);
             let mut i = 0usize;
             while i < wires.len() {
                 let n = (wires.len() - i).min(per);
@@ -826,24 +829,28 @@ mod imp {
             .zip(opts.gray_levels)
             .map(|(m, g)| Params::new(m as u8, g as u8));
         let mut list = probe_candidates(&opts, forced_params);
-        // 符号大小必须能放进**所有**候选参数的数据帧。以引导帧容量（或用户
-        // 强制参数）为基准选符号，再把放不下的候选剔除，避免选到低容量档
-        // 后每帧浪费一半空间。
+        // 0.29.1 起数据帧 tile 恢复 RS(255,217) 纠错（0.28 验证过 8 级灰度
+        // 经远程桌面视频流可稳定纠错）。符号大小按帧容量扣除 RS 纠错开销后
+        // 计算：4px/8 级帧容量约 36530B，RS 有效载荷约 31031B，故默认选
+        // 30720 字节符号（而非 32768，RS 编码后会超出帧容量）。
         let base_cap = match forced_params {
             Some(p) => params_capacity(area, p),
             None => guide.payload_capacity(GRAY_LEVELS_DEFAULT),
         };
+        let raw_cap = rs_payload_capacity(base_cap);
         let symbol_size = opts
             .symbol_size
-            .unwrap_or_else(|| choose_symbol_size(base_cap));
+            .unwrap_or_else(|| choose_symbol_size(raw_cap));
         let wire_need = symbol_size as usize + 4 + TILE_HEADER_LEN;
-        if symbol_size == 0 || wire_need > base_cap {
+        if symbol_size == 0 || rs_encoded_size(wire_need) > base_cap {
             return Err(OptransError::InvalidArgument(format!(
-                "符号大小 {} 无法放进帧容量 {}，请降低 --symbol-size 或提高灰度级",
-                symbol_size, base_cap
+                "符号大小 {} 经 RS 编码后（{} 字节）无法放进帧容量 {}，请降低 --symbol-size 或提高灰度级",
+                symbol_size,
+                rs_encoded_size(wire_need),
+                base_cap
             )));
         }
-        list.retain(|p| params_capacity(area, *p) >= wire_need);
+        list.retain(|p| rs_encoded_size(wire_need) <= params_capacity(area, *p));
         if list.is_empty() {
             return Err(OptransError::InvalidArgument(format!(
                 "没有候选参数能容纳 {} 字节的符号，请降低 --symbol-size",
@@ -924,10 +931,14 @@ mod imp {
             )
         };
         let cap = params_capacity(area, params);
-        if symbol_size as usize + 4 + TILE_HEADER_LEN > cap {
+        let wire_need = symbol_size as usize + 4 + TILE_HEADER_LEN;
+        if rs_encoded_size(wire_need) > cap {
             return Err(OptransError::InvalidArgument(format!(
-                "选定参数 {:?} 的帧容量 {} 放不下符号 {}，请降低 --symbol-size",
-                params, cap, symbol_size
+                "选定参数 {:?} 的帧容量 {} 放不下 RS 编码后的符号 {}（{} 字节），请降低 --symbol-size",
+                params,
+                cap,
+                symbol_size,
+                rs_encoded_size(wire_need)
             )));
         }
         info!(

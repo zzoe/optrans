@@ -43,6 +43,35 @@ fn scale_nearest(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<
     out
 }
 
+fn scale_bilinear(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dw * dh * 4];
+    for y in 0..dh {
+        let fy = (y as f64 + 0.5) * sh as f64 / dh as f64 - 0.5;
+        let y0 = fy.floor().max(0.0) as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = (fy - y0 as f64).clamp(0.0, 1.0);
+        for x in 0..dw {
+            let fx = (x as f64 + 0.5) * sw as f64 / dw as f64 - 0.5;
+            let x0 = fx.floor().max(0.0) as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = (fx - x0 as f64).clamp(0.0, 1.0);
+            for c in 0..3 {
+                let p00 = src[(y0 * sw + x0) * 4 + c] as f64;
+                let p01 = src[(y0 * sw + x1) * 4 + c] as f64;
+                let p10 = src[(y1 * sw + x0) * 4 + c] as f64;
+                let p11 = src[(y1 * sw + x1) * 4 + c] as f64;
+                let v = p00 * (1.0 - wx) * (1.0 - wy)
+                    + p01 * wx * (1.0 - wy)
+                    + p10 * (1.0 - wx) * wy
+                    + p11 * wx * wy;
+                out[(y * dw + x) * 4 + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+            out[(y * dw + x) * 4 + 3] = 255;
+        }
+    }
+    out
+}
+
 fn box_blur(img: &mut [u8], w: usize, h: usize) {
     let src = img.to_vec();
     for y in 0..h {
@@ -198,6 +227,102 @@ fn control_frame_survives_gamma_distortion() {
         add_noise(&mut canvas, 4);
         let parsed = find_control(&canvas, cw as i32, ch as i32).expect("gamma 畸变后未解出控制帧");
         assert_eq!(parsed, cf, "gamma={gamma}");
+    }
+}
+
+#[test]
+fn eight_level_live_like_data_frame_survives_compression_noise() {
+    // 实测 Horizon 视频流：4px 模块（2x 显示为 8px）下 8 级灰度间隔被压到 ~25、
+    // 模块采样噪声 σ≈4.5（波动 ±14），单 tile 无纠错必坏 CRC。
+    // 数据帧恢复 RS(255,217) 帧内纠错后，8 级灰度仍应稳定还原 30KB tile。
+    let area = (1668u32, 944u32);
+    let params = Params::new(4, 8);
+    let symbol_size = 30720u16;
+    let wire = optrans::protocol::frame::symbol_wire_len(symbol_size);
+    let tile = Tile {
+        session_tag: 0x0959,
+        volume_id: 0,
+        source_block: 0,
+        first_symbol: 0,
+        count: 1,
+        symbols: (0..wire).map(|i| (i * 13 + 7) as u8).collect(),
+    };
+    let payload = tile.encode();
+    let pixels = render_data(&payload, 0, area, &params).unwrap();
+    let geo = geometry(area, 4).unwrap();
+    let (fw, fh) = geo.frame_px();
+    let (sw, sh) = ((fw as f64 * 2.02) as usize, (fh as f64 * 2.02) as usize);
+    let mut scaled = scale_bilinear(&pixels, fw as usize, fh as usize, sw, sh);
+    // 模拟截屏色彩压缩：动态范围压到 78..251（实测 8 级间距被压到 ~25）
+    for c in scaled.chunks_exact_mut(4) {
+        for k in 0..3 {
+            let v = c[k] as f64 / 255.0;
+            c[k] = (78.0 + 173.0 * v).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    add_noise(&mut scaled, 10);
+    let (cw, ch) = (3420usize, 2224usize);
+    let canvas = compose(&scaled, sw, sh, cw, ch, 42, 260);
+    let locs = locate_frame_all_with_diag(&canvas, cw as i32, ch as i32);
+    let mut ok = false;
+    for (loc, _) in locs.iter().take(8) {
+        if let Ok(d) = decode_data(&canvas, cw as i32, ch as i32, loc, 8, wire) {
+            if !d.tiles.is_empty() {
+                assert_eq!(d.tiles[0].symbols, tile.symbols);
+                ok = true;
+                break;
+            }
+        }
+    }
+    assert!(ok, "8 级大数据帧（RS 纠错）解码失败");
+}
+
+#[test]
+fn large_data_frame_survives_gamma_and_blur() {
+    // 8px 模块（4px 引导参数 × 2 倍显示）+ gamma + 视频模糊：
+    // 5×5 采样窗越界会污染灰度，靠 RS(255,217) 纠错兜底
+    let area = (1668u32, 944u32);
+    let params = Params::new(4, 8);
+    let symbol_size = 30720u16;
+    let wire = optrans::protocol::frame::symbol_wire_len(symbol_size);
+    let tile = Tile {
+        session_tag: 0x1234,
+        volume_id: 0,
+        source_block: 0,
+        first_symbol: 0,
+        count: 1,
+        symbols: (0..wire).map(|i| (i * 7 + 3) as u8).collect(),
+    };
+    let payload = tile.encode();
+    let pixels = render_data(&payload, 0, area, &params).unwrap();
+    let geo = geometry(area, 4).unwrap();
+    let (fw, fh) = geo.frame_px();
+    let (sw, sh) = ((fw as f64 * 2.02) as usize, (fh as f64 * 2.02) as usize);
+    let mut scaled = scale_bilinear(&pixels, fw as usize, fh as usize, sw, sh);
+    box_blur(&mut scaled, sw, sh);
+    add_noise(&mut scaled, 3);
+    for gamma in [0.6f64, 1.5] {
+        let mut g = scaled.clone();
+        for c in g.chunks_exact_mut(4) {
+            for k in 0..3 {
+                let v = c[k] as f64 / 255.0;
+                c[k] = (255.0 * v.powf(gamma)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        let (cw, ch) = (3420usize, 2224usize);
+        let canvas = compose(&g, sw, sh, cw, ch, 42, 260);
+        let locs = locate_frame_all_with_diag(&canvas, cw as i32, ch as i32);
+        let mut ok = false;
+        for (loc, _) in locs.iter().take(8) {
+            if let Ok(d) = decode_data(&canvas, cw as i32, ch as i32, loc, 8, wire) {
+                if !d.tiles.is_empty() {
+                    assert_eq!(d.tiles[0].symbols, tile.symbols);
+                    ok = true;
+                    break;
+                }
+            }
+        }
+        assert!(ok, "gamma={gamma} 大数据帧解不出 tile");
     }
 }
 

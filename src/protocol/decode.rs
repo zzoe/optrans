@@ -1,7 +1,7 @@
-//! 0.29 帧解码（免 RS）
+//! 0.29 帧解码（控制帧免 RS；数据帧 tile 经 RS(255,217) 帧内纠错）
 //!
 //! 格式信息仍然带 CRC，用来校正 `modules_w`；`modules_h` 没有可校验信息，
-//! 用报文 CRC（控制帧）或 tile CRC 成功率作为裁决，失败时做小范围扫描。
+//! 用报文 CRC（控制帧）或 RS 纠错 + tile CRC 成功率作为裁决，失败时做小范围扫描。
 
 use crate::common::error::{OptransError, OptransResult};
 use crate::common::mask;
@@ -26,20 +26,21 @@ fn histogram(values: &[u8]) -> [u8; 8] {
     hist
 }
 
-/// 解码一帧原始载荷（不做 RS），并统计数据模块亮度直方图
-pub fn decode_payload_raw(
+/// 解码一帧原始载荷（不做 RS），返回多组候选阈值解出的结果，
+/// 由上层 tile CRC 裁决（数据帧没有控制帧那样 CRC 内嵌的逐份校验）。
+pub fn decode_payload_raw_candidates(
     pixels: &[u8],
     img_width: i32,
     img_height: i32,
     loc: &FrameLocation,
     payload_bytes: usize,
     gray_levels: u32,
-) -> OptransResult<RawFrame> {
+) -> OptransResult<Vec<RawFrame>> {
     if payload_bytes == 0 {
-        return Ok(RawFrame {
+        return Ok(vec![RawFrame {
             payload: Vec::new(),
             gray_hist: [0u8; 8],
-        });
+        }]);
     }
     let config = GrayEncodingConfig::new(gray_levels)?;
     let bits = config.bits_per_module() as usize;
@@ -55,12 +56,16 @@ pub fn decode_payload_raw(
         )));
     }
     let relevant = &values[..modules_needed];
-    let thresholds = fitted_thresholds(relevant, gray_levels, &config.thresholds);
-    let decoded = extract::decode_gray_n(relevant, gray_levels, &thresholds, payload_bytes);
-    Ok(RawFrame {
-        payload: mask::apply_mask(&decoded),
-        gray_hist: histogram(relevant),
-    })
+    let hist = histogram(relevant);
+    let mut out = Vec::new();
+    for thresholds in threshold_candidates(relevant, gray_levels, &config.thresholds) {
+        let decoded = extract::decode_gray_n(relevant, gray_levels, &thresholds, payload_bytes);
+        out.push(RawFrame {
+            payload: mask::apply_mask(&decoded),
+            gray_hist: hist,
+        });
+    }
+    Ok(out)
 }
 
 /// 0.29 阈值标定：生成若干组候选阈值
@@ -108,14 +113,6 @@ fn threshold_candidates(values: &[u8], levels: u32, ideal: &[u8]) -> Vec<Vec<u8>
     }
     push(ideal.to_vec(), &mut out);
     out
-}
-
-/// 单组阈值（数据帧路径）：优先 k-means，其次线性回归，最后理想阈值
-fn fitted_thresholds(values: &[u8], levels: u32, ideal: &[u8]) -> Vec<u8> {
-    threshold_candidates(values, levels, ideal)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| ideal.to_vec())
 }
 
 /// 间隙聚类 + 理想等距回归（缺电平场景用）：簇心 → 最近电平序号，
@@ -336,6 +333,43 @@ fn decode_control_payload(
     Err(best_err.unwrap_or_else(|| OptransError::FrameDecode("控制帧解码失败".to_string())))
 }
 
+/// 生成 modules_h 候选序列（按宽度修正比例折算初值 + 两侧扫描）
+///
+/// 格式信息把 modules_w 修正后，modules_h 的定位估计通常存在同比例误差
+/// （gamma/缩放/阈值偏差会同时放大两个方向的模块尺寸估计）。按宽度修正
+/// 比例折算 h 初值，再在其两侧扫描，避免固定 ±6 漏掉真值。
+fn geometry_h_candidates(loc: &FrameLocation, geo: &FrameLocation, scan: i32) -> Vec<u32> {
+    let w_ratio = if loc.modules_w > 7 && geo.modules_w != loc.modules_w {
+        (geo.modules_w as f64 - 7.0) / (loc.modules_w as f64 - 7.0)
+    } else {
+        1.0
+    };
+    let base_h = if (w_ratio - 1.0).abs() > 0.005 {
+        (7.0 + (geo.modules_h as f64 - 7.0) * w_ratio).round() as i32
+    } else {
+        geo.modules_h as i32
+    };
+    let mut out: Vec<u32> = Vec::new();
+    let push_h = |v: i32, out: &mut Vec<u32>| {
+        if v >= 14 && !out.contains(&(v as u32)) {
+            out.push(v as u32);
+        }
+    };
+    push_h(base_h, &mut out);
+    for delta in 1..=scan {
+        push_h(base_h + delta, &mut out);
+        push_h(base_h - delta, &mut out);
+    }
+    if base_h != geo.modules_h as i32 {
+        push_h(geo.modules_h as i32, &mut out);
+        for delta in 1..=scan {
+            push_h(geo.modules_h as i32 + delta, &mut out);
+            push_h(geo.modules_h as i32 - delta, &mut out);
+        }
+    }
+    out
+}
+
 /// 解码控制帧
 pub fn decode_control(
     pixels: &[u8],
@@ -359,38 +393,7 @@ pub fn decode_control(
         )));
     }
 
-    // 格式信息把 modules_w 修正后，modules_h 的定位估计通常存在同比例误差
-    // （gamma/缩放/阈值偏差会同时放大两个方向的模块尺寸估计）。按宽度修正
-    // 比例折算 h 初值，再在其两侧扫描，避免固定 ±6 漏掉真值。
-    let w_ratio = if loc.modules_w > 7 && geo.modules_w != loc.modules_w {
-        (geo.modules_w as f64 - 7.0) / (loc.modules_w as f64 - 7.0)
-    } else {
-        1.0
-    };
-    let base_h = if (w_ratio - 1.0).abs() > 0.005 {
-        (7.0 + (geo.modules_h as f64 - 7.0) * w_ratio).round() as i32
-    } else {
-        geo.modules_h as i32
-    };
-    const H_SCAN: i32 = 10;
-    let mut h_cands: Vec<u32> = Vec::new();
-    let push_h = |v: i32, out: &mut Vec<u32>| {
-        if v >= 14 && !out.contains(&(v as u32)) {
-            out.push(v as u32);
-        }
-    };
-    push_h(base_h, &mut h_cands);
-    for delta in 1..=H_SCAN {
-        push_h(base_h + delta, &mut h_cands);
-        push_h(base_h - delta, &mut h_cands);
-    }
-    if base_h != geo.modules_h as i32 {
-        push_h(geo.modules_h as i32, &mut h_cands);
-        for delta in 1..=H_SCAN {
-            push_h(geo.modules_h as i32 + delta, &mut h_cands);
-            push_h(geo.modules_h as i32 - delta, &mut h_cands);
-        }
-    }
+    let h_cands = geometry_h_candidates(loc, &geo, 10);
 
     let mut best_err = None;
     // 先原位置扫 modules_h；全部失败再按 3×3 网格平移重试
@@ -455,50 +458,64 @@ pub fn decode_data(
             payload_len
         )));
     }
+    // payload_bytes 记录的是 RS 编码前的 tile 原始长度；
+    // 实际写入数据模块的是 RS 编码后的长度（4 字节长度头 + 255 字节整块）。
+    let encoded_len = crate::common::reed_solomon_utils::rs_encoded_size(payload_len);
+    let rs = crate::decoder::reed_solomon::RsDecoder::new();
 
+    let h_cands = geometry_h_candidates(loc, &geo, 10);
     let mut best: Option<DecodedData> = None;
-    for delta in 0..=6i32 {
-        for sign in [0i32, 1, -1] {
-            if delta == 0 && sign != 0 {
+    let mut rs_failed = 0usize;
+    for &cand_h in &h_cands {
+        let cand = base::with_geometry(&geo, geo.modules_w, cand_h);
+        let Ok(raws) = decode_payload_raw_candidates(
+            pixels,
+            img_width,
+            img_height,
+            &cand,
+            encoded_len,
+            gray_levels,
+        ) else {
+            continue;
+        };
+        // 多组候选阈值（k-means 抗 gamma / 线性回归抗缺电平）逐组 RS 纠错后
+        // 交给 tile CRC 裁决
+        for raw in raws {
+            let Ok(tile_bytes) = rs.decode_with_len(&raw.payload, payload_len) else {
+                rs_failed += 1;
                 continue;
+            };
+            let (tiles, bad) = Tile::parse_all(&tile_bytes, symbol_wire);
+            let n_tiles = tiles.len();
+            let result = DecodedData {
+                tiles,
+                bad_tiles: bad,
+                gray_hist: raw.gray_hist,
+                payload_bytes: payload_len,
+            };
+            let better = best
+                .as_ref()
+                .map(|b| result.tiles.len() > b.tiles.len())
+                .unwrap_or(true);
+            if better {
+                best = Some(result);
             }
-            let cand_h = geo.modules_h as i32 + sign * delta;
-            if cand_h < 14 {
-                continue;
-            }
-            let cand = base::with_geometry(&geo, geo.modules_w, cand_h as u32);
-            if let Ok(raw) = decode_payload_raw(
-                pixels,
-                img_width,
-                img_height,
-                &cand,
-                payload_len,
-                gray_levels,
-            ) {
-                let (tiles, bad) = Tile::parse_all(&raw.payload, symbol_wire);
-                let result = DecodedData {
-                    tiles,
-                    bad_tiles: bad,
-                    gray_hist: raw.gray_hist,
-                    payload_bytes: payload_len,
-                };
-                let better = best
-                    .as_ref()
-                    .map(|b| result.tiles.len() > b.tiles.len())
-                    .unwrap_or(true);
-                if better {
-                    best = Some(result);
-                }
-                if best.as_ref().map(|b| b.tiles.len()).unwrap_or(0) > 0 {
-                    return Ok(best.unwrap());
-                }
-            }
-            if delta == 0 {
-                break;
+            if n_tiles > 0 {
+                return Ok(best.unwrap());
             }
         }
     }
-    best.ok_or_else(|| OptransError::FrameDecode("数据帧解码失败".to_string()))
+    match best {
+        Some(b) if !b.tiles.is_empty() => Ok(b),
+        Some(b) => Err(OptransError::FrameDecode(format!(
+            "数据帧 0 个有效 tile（坏 CRC {} 个，RS 纠错失败 {} 组）",
+            b.bad_tiles, rs_failed
+        ))),
+        None => Err(OptransError::FrameDecode(format!(
+            "数据帧解码失败（RS 纠错失败 {} 组）",
+            rs_failed
+        ))),
+    }
 }
 
 #[cfg(test)]

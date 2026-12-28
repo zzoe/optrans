@@ -160,6 +160,7 @@ impl Receiver {
     fn process_frame(&mut self, pixels: &[u8], w: i32, h: i32) -> OptransResult<()> {
         let locs = crate::decoder::locate::locate_frame_all_with_diag(pixels, w, h);
         let mut diag_tried: Vec<String> = Vec::new();
+        let mut diag_data: Option<String> = None;
         for (loc, _) in locs.iter().take(8) {
             // 控制帧优先（不受数据参数影响）
             match decode_control(pixels, w, h, loc) {
@@ -183,25 +184,56 @@ impl Receiver {
                         self.handle_data(&d)?;
                         return Ok(());
                     }
-                    _ => {}
+                    Ok(d) => {
+                        if diag_data.is_none() {
+                            diag_data = Some(format!(
+                                "w={} h={} ms={:.1}: 数据帧 0 个有效 tile（坏 CRC {} 个）",
+                                loc.modules_w, loc.modules_h, loc.tl.module_size, d.bad_tiles
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        if diag_data.is_none() {
+                            diag_data = Some(format!(
+                                "w={} h={} ms={:.1}: {}",
+                                loc.modules_w, loc.modules_h, loc.tl.module_size, e
+                            ));
+                        }
+                    }
                 }
             }
         }
         // 等待期间的诊断（每 2s 一条），帮助区分「画面里没定位到候选」与「找到候选但解码失败」
         if self.last_diag.elapsed() > Duration::from_millis(2000) {
             self.last_diag = Instant::now();
-            if locs.is_empty() {
-                info!(
-                    "等待握手页：截屏 {}x{} 未找到 finder 候选（请确认发送端握手页完整显示在屏幕上）",
-                    w, h
-                );
+            let data_phase = self.commit.is_some() || self.probe.is_some();
+            let label = if data_phase {
+                "数据阶段"
             } else {
+                "等待握手页"
+            };
+            if locs.is_empty() {
+                if data_phase {
+                    info!("{}：截屏 {}x{} 未找到 finder 候选", label, w, h);
+                } else {
+                    info!(
+                        "{}：截屏 {}x{} 未找到 finder 候选（请确认发送端握手页完整显示在屏幕上）",
+                        label, w, h
+                    );
+                }
+            } else {
+                let detail = if data_phase {
+                    diag_data.clone().unwrap_or_else(|| diag_tried.join(" | "))
+                } else {
+                    diag_tried.join(" | ")
+                };
                 info!(
-                    "等待握手页：截屏 {}x{}，候选 {} 个；{}",
+                    "{}：截屏 {}x{}，候选 {} 个；{}",
+                    label,
                     w,
                     h,
                     locs.len(),
-                    diag_tried.join(" | ")
+                    detail
                 );
             }
         }

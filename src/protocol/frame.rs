@@ -254,7 +254,12 @@ pub fn build_control(control: &ControlFrame, seq: u16) -> OptransResult<Frame> {
     })
 }
 
-/// 构建数据帧的物理容器（`FrameType::Data`，免 RS）
+/// 构建数据帧的物理容器（`FrameType::Data`，载荷经 RS(255,217) 纠错）
+///
+/// `payload` 是原始 tile 字节；`format_info.payload_bytes` 记录原始长度，
+/// `encoded_payload` 为 RS 编码后的字节（接收端按 `rs_encoded_size(payload_bytes)`
+/// 提取并纠错还原）。远程桌面视频流下 8 级灰度会有约 1% 模块误判，靠 RS
+/// 每 255 字节块纠 19 字节错误保证数据帧可用。
 pub fn build_data(payload: Vec<u8>, seq: u16) -> OptransResult<Frame> {
     if payload.is_empty() {
         return Err(OptransError::InvalidArgument(
@@ -275,9 +280,11 @@ pub fn build_data(payload: Vec<u8>, seq: u16) -> OptransResult<Frame> {
         payload_bytes: payload.len() as u32,
         encoding_mode_bit: 1,
     };
+    let encoder = crate::encoder::reed_solomon::RsEncoder::new();
+    let encoded_payload = encoder.encode(&payload)?;
     Ok(Frame {
         format_info: info,
-        encoded_payload: payload,
+        encoded_payload,
     })
 }
 
@@ -355,6 +362,13 @@ mod tests {
         assert_eq!(f.format_info.frame_type, FrameType::Data);
         assert_eq!(f.format_info.frame_sequence, 42);
         assert_eq!(f.format_info.payload_bytes, 3);
-        assert_eq!(f.encoded_payload, vec![1, 2, 3]);
+        assert_eq!(
+            f.encoded_payload.len(),
+            crate::common::reed_solomon_utils::rs_encoded_size(3)
+        );
+        let decoded = crate::decoder::reed_solomon::RsDecoder::new()
+            .decode_with_len(&f.encoded_payload, 3)
+            .unwrap();
+        assert_eq!(decoded, vec![1, 2, 3]);
     }
 }
