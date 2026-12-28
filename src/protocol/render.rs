@@ -35,12 +35,9 @@ impl Geometry {
         )
     }
 
-    /// 数据模块总数
+    /// 数据模块总数（排除 finder、格式信息区与 finder 静区，与渲染端一致）
     pub fn data_modules(&self) -> usize {
-        let total = self.modules_w as usize * self.modules_h as usize;
-        let finder = 3 * 7 * 7;
-        let format = 2 * self.modules_w.saturating_sub(14) as usize;
-        total.saturating_sub(finder).saturating_sub(format)
+        crate::encoder::render::data_module_count(self.modules_w as usize, self.modules_h as usize)
     }
 
     /// 数据区可承载的原始字节数

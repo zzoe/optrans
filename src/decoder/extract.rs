@@ -202,6 +202,34 @@ pub fn extract_data_modules_range(
     encoding_mode: &EncodingMode,
     skip_quiet: bool,
 ) -> Vec<u8> {
+    extract_data_modules_range_window(
+        pixels,
+        img_width,
+        img_height,
+        loc,
+        start_module,
+        count,
+        encoding_mode,
+        skip_quiet,
+        None,
+    )
+}
+
+/// 同 [`extract_data_modules_range`]，但可强制灰度采样窗口边长（像素）。
+///
+/// 视频流下模块内噪声与定位偏差方向不定：5×5 抗噪最强但要求中心对准，
+/// 3×3 对偏移更宽容。数据帧解码用多窗口候选 + RS 裁决，选出能纠正的组合。
+pub fn extract_data_modules_range_window(
+    pixels: &[u8],
+    img_width: i32,
+    img_height: i32,
+    loc: &FrameLocation,
+    start_module: usize,
+    count: usize,
+    encoding_mode: &EncodingMode,
+    skip_quiet: bool,
+    window_override: Option<i32>,
+) -> Vec<u8> {
     let n_w = loc.modules_w as usize;
     let n_h = loc.modules_h as usize;
     let s = 7usize;
@@ -251,6 +279,7 @@ pub fn extract_data_modules_range(
                     row,
                     encoding_mode,
                     module_size,
+                    window_override,
                 );
                 values.push(module_val);
             }
@@ -303,6 +332,7 @@ pub fn sample_module(
         module_row,
         encoding_mode,
         module_size,
+        None,
     )
 }
 
@@ -329,15 +359,16 @@ pub(crate) fn mean_module_size(loc: &FrameLocation) -> f64 {
 /// （19/255），而前面 11 块完全正确——典型的逐模块随机误判。
 ///
 /// 窗口必须完全落在模块内，否则相邻模块的极值会污染均值（权重 1/n²，
-/// 影响远大于噪声）。中心取整误差 0.5px + 仿射漂移 0.5px + 视频模糊 1px +
-/// 半宽 n/2，要求 m ≥ n + 4（留足边缘余量，数据帧 32KB 单 tile CRC 对
-/// 个别模块越界极其敏感）：
-/// - m ≥ 9px → 5×5（σ 降 5 倍）
-/// - m ≥ 5px → 3×3（σ 降 3 倍；实测 8px 模块用 5×5 在模糊+gamma 下越界）
+/// 影响远大于噪声）。0.28 在 8px 模块上用 5×5（m ≥ 7）配合 RS 纠错可在
+/// 真实远程桌面视频流下稳定还原数据帧；0.29.1 一度收紧到 m ≥ 9 改用 3×3，
+/// 实测 8 级灰度模块误判率上升导致 RS 整帧失败。这里恢复 5×5，并保留
+/// 多窗口候选（见 `extract_data_modules_range_window`）兜底定位偏移场景：
+/// - m ≥ 7px → 5×5（σ 降 5 倍）
+/// - m ≥ 5px → 3×3（σ 降 3 倍）
 /// - m ≥ 4px → 2×2（σ 降 2 倍，偶数窗口向右下偏半像素仍在模块内）
 /// - m < 4px → 单点
 pub(crate) fn gray_sample_window(module_size: f64) -> i32 {
-    if module_size >= 9.0 {
+    if module_size >= 7.0 {
         5
     } else if module_size >= 5.0 {
         3
@@ -359,6 +390,7 @@ fn sample_module_with_affine(
     module_row: usize,
     encoding_mode: &EncodingMode,
     module_size: f64,
+    window_override: Option<i32>,
 ) -> u8 {
     let (px, py) = affine.to_pixel(module_col, module_row);
 
@@ -367,7 +399,7 @@ fn sample_module_with_affine(
             sample_module_binary_at(pixels, img_width, img_height, px, py)
         }
         EncodingMode::Gray(_) => {
-            let n = gray_sample_window(module_size);
+            let n = window_override.unwrap_or_else(|| gray_sample_window(module_size));
             // M11: 2D 判界（镜像 sample_pixel_point）——负坐标经 wrapping 转 usize
             // 会绕回巨大正数，仅靠 idx 长度判断会读到远处像素（甚至越界返回 0）
             let cx = px.round() as i32;

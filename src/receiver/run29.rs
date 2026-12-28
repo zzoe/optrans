@@ -25,6 +25,26 @@ use crate::protocol::resume::{ResumeState, VolumeProgress, pick_free_output};
 use crate::protocol::session::STALL_TIMEOUT_MS;
 use crate::protocol::volume::{VolumeInfo, hash_file, plan_volumes, write_range};
 
+/// 调试用：数据阶段首次解码失败时保存原始截屏（`OPTRANS_DUMP_FAIL=路径`）
+static FAIL_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn dump_failure_screen_once(pixels: &[u8], w: i32, h: i32) {
+    use std::sync::atomic::Ordering;
+    if FAIL_DUMPED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(path) = std::env::var("OPTRANS_DUMP_FAIL") else {
+        return;
+    };
+    if path.is_empty() || FAIL_DUMPED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    match fs::write(&path, pixels) {
+        Ok(()) => warn!("已保存解码失败截屏: {}（{}x{} RGBA）", path, w, h),
+        Err(e) => warn!("保存失败截屏 {} 失败: {}", path, e),
+    }
+}
+
 /// 接收端选项
 #[derive(Debug, Clone)]
 pub struct ReceiveOptions {
@@ -202,6 +222,9 @@ impl Receiver {
                     }
                 }
             }
+        }
+        if (self.commit.is_some() || self.probe.is_some()) && diag_data.is_some() {
+            dump_failure_screen_once(pixels, w, h);
         }
         // 等待期间的诊断（每 2s 一条），帮助区分「画面里没定位到候选」与「找到候选但解码失败」
         if self.last_diag.elapsed() > Duration::from_millis(2000) {

@@ -35,6 +35,7 @@ pub fn decode_payload_raw_candidates(
     loc: &FrameLocation,
     payload_bytes: usize,
     gray_levels: u32,
+    window_override: Option<i32>,
 ) -> OptransResult<Vec<RawFrame>> {
     if payload_bytes == 0 {
         return Ok(vec![RawFrame {
@@ -46,8 +47,17 @@ pub fn decode_payload_raw_candidates(
     let bits = config.bits_per_module() as usize;
     let modules_needed = (payload_bytes * 8).div_ceil(bits);
     let mode = EncodingMode::Gray(gray_levels);
-    let values =
-        extract::extract_data_modules(pixels, img_width, img_height, loc, modules_needed, &mode);
+    let values = extract::extract_data_modules_range_window(
+        pixels,
+        img_width,
+        img_height,
+        loc,
+        0,
+        modules_needed,
+        &mode,
+        true,
+        window_override,
+    );
     if values.len() < modules_needed {
         return Err(OptransError::FrameDecode(format!(
             "数据模块不足: 需要 {}，实际 {}",
@@ -108,11 +118,82 @@ fn threshold_candidates(values: &[u8], levels: u32, ideal: &[u8]) -> Vec<Vec<u8>
             push(t, &mut out);
         }
     }
+    if let Some(t) = quantile_kmeans_thresholds(&counts, lv) {
+        push(t, &mut out);
+    }
     if let Some(t) = linear_fitted_thresholds(&counts, lv) {
         push(t, &mut out);
     }
     push(ideal.to_vec(), &mut out);
     out
+}
+
+/// 0.28 的阈值标定：2%/98% 分位定黑/白范围，等距初始化后 Lloyd 迭代，
+/// 相邻簇心中点作判界。与 DP k-means 互为兜底（噪声重叠导致簇被劈裂时
+/// Lloyd 从等距初值出发通常落在真实电平上）。
+fn quantile_kmeans_thresholds(counts: &[u32; 256], lv: usize) -> Option<Vec<u8>> {
+    if lv < 2 {
+        return None;
+    }
+    let total: u32 = counts.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    let quantile = |q: f64| -> f64 {
+        let target = (total as f64 * q).max(1.0) as u32;
+        let mut acc = 0u32;
+        for (v, &n) in counts.iter().enumerate() {
+            acc += n;
+            if acc >= target {
+                return v as f64;
+            }
+        }
+        255.0
+    };
+    let lo = quantile(0.02);
+    let hi = quantile(0.98);
+    if hi - lo < 32.0 {
+        return None;
+    }
+    let mut centers: Vec<f64> = (0..lv)
+        .map(|i| lo + (hi - lo) * i as f64 / (lv - 1) as f64)
+        .collect();
+    for _ in 0..8 {
+        let mut sums = vec![0.0f64; lv];
+        let mut weights = vec![0.0f64; lv];
+        for (v, &n) in counts.iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            let val = v as f64;
+            let mut best = 0usize;
+            let mut best_d = f64::MAX;
+            for (i, &c) in centers.iter().enumerate() {
+                let d = (val - c).abs();
+                if d < best_d {
+                    best_d = d;
+                    best = i;
+                }
+            }
+            sums[best] += val * n as f64;
+            weights[best] += n as f64;
+        }
+        for i in 0..lv {
+            if weights[i] > 0.0 {
+                centers[i] = sums[i] / weights[i];
+            }
+        }
+    }
+    centers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(
+        (0..lv - 1)
+            .map(|i| {
+                ((centers[i] + centers[i + 1]) / 2.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            })
+            .collect(),
+    )
 }
 
 /// 间隙聚类 + 理想等距回归（缺电平场景用）：簇心 → 最近电平序号，
@@ -305,7 +386,7 @@ fn decode_control_payload(
                 k * (total_copies - 1) / (tries - 1)
             };
             let start = copy_idx * modules_per_copy;
-            let slice = extract::extract_data_modules_range(
+            let slice = extract::extract_data_modules_range_window(
                 pixels,
                 img_width,
                 img_height,
@@ -314,6 +395,7 @@ fn decode_control_payload(
                 modules_per_copy,
                 &mode,
                 skip_quiet,
+                None,
             );
             if slice.len() < modules_per_copy {
                 continue;
@@ -464,56 +546,123 @@ pub fn decode_data(
     let rs = crate::decoder::reed_solomon::RsDecoder::new();
 
     let h_cands = geometry_h_candidates(loc, &geo, 10);
-    let mut best: Option<DecodedData> = None;
-    let mut rs_failed = 0usize;
-    for &cand_h in &h_cands {
-        let cand = base::with_geometry(&geo, geo.modules_w, cand_h);
-        let Ok(raws) = decode_payload_raw_candidates(
-            pixels,
-            img_width,
-            img_height,
-            &cand,
-            encoded_len,
-            gray_levels,
-        ) else {
-            continue;
-        };
-        // 多组候选阈值（k-means 抗 gamma / 线性回归抗缺电平）逐组 RS 纠错后
-        // 交给 tile CRC 裁决
-        for raw in raws {
-            let Ok(tile_bytes) = rs.decode_with_len(&raw.payload, payload_len) else {
-                rs_failed += 1;
-                continue;
-            };
-            let (tiles, bad) = Tile::parse_all(&tile_bytes, symbol_wire);
-            let n_tiles = tiles.len();
-            let result = DecodedData {
-                tiles,
-                bad_tiles: bad,
-                gray_hist: raw.gray_hist,
-                payload_bytes: payload_len,
-            };
-            let better = best
-                .as_ref()
-                .map(|b| result.tiles.len() > b.tiles.len())
-                .unwrap_or(true);
-            if better {
-                best = Some(result);
+    let base_h = h_cands[0];
+
+    // 采样窗口候选：m≥7 默认 5×5（0.28 在 8px 模块下的成功配置），
+    // 其余窗口用 RS 严格纠错裁决，兼容定位偏移 / 2.02x 缩放等边界场景。
+    let ms = extract::mean_module_size(&geo);
+    let auto_w = extract::gray_sample_window(ms);
+    let mut full_windows = vec![auto_w];
+    let mut others: Vec<i32> = [5, 3, 2, 1].into_iter().filter(|&w| w != auto_w).collect();
+    others.sort_by_key(|&w| (w - auto_w).abs());
+    full_windows.extend(others);
+    let primary_windows: Vec<i32> = full_windows.iter().copied().take(2).collect();
+
+    let mk = |dx: i32, dy: i32, h: u32| -> FrameLocation {
+        let shifted = shift_loc(&geo, dx, dy);
+        base::with_geometry(&shifted, shifted.modules_w, h)
+    };
+    let mut trials: Vec<(FrameLocation, Vec<i32>)> = Vec::new();
+    let mut seen: Vec<(i32, i32, u32)> = Vec::new();
+    let mut push =
+        |dx: i32, dy: i32, h: u32, windows: &[i32], trials: &mut Vec<(FrameLocation, Vec<i32>)>| {
+            if seen.contains(&(dx, dy, h)) {
+                return;
             }
-            if n_tiles > 0 {
-                return Ok(best.unwrap());
+            seen.push((dx, dy, h));
+            trials.push((mk(dx, dy, h), windows.to_vec()));
+        };
+
+    // Tier 0：基准几何，全部窗口
+    push(0, 0, base_h, &full_windows, &mut trials);
+    // Tier 1：基准几何 ±1px 平移（定位中心偏 1px 时 5×5 会采到邻模块）
+    for (dx, dy) in [
+        (-1i32, 0i32),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (1, 1),
+        (-1, 1),
+        (1, -1),
+    ] {
+        push(dx, dy, base_h, &primary_windows, &mut trials);
+    }
+    // Tier 2：基准几何 ±1..4 模块高度误差
+    for delta in 1..=4i32 {
+        for h in [base_h as i32 + delta, base_h as i32 - delta] {
+            if h >= 14 {
+                push(0, 0, h as u32, &primary_windows, &mut trials);
             }
         }
     }
+    // Tier 3：其余 modules_h 候选（±5..±10 及按宽度比例折算的另一组）
+    for &h in &h_cands {
+        push(0, 0, h, &[auto_w], &mut trials);
+    }
+
+    let mut best: Option<DecodedData> = None;
+    let mut rs_failed = 0usize;
+    let mut first_rs_err: Option<String> = None;
+    for (cand, windows) in &trials {
+        for &win in windows {
+            let Ok(raws) = decode_payload_raw_candidates(
+                pixels,
+                img_width,
+                img_height,
+                cand,
+                encoded_len,
+                gray_levels,
+                Some(win),
+            ) else {
+                continue;
+            };
+            // 多组候选阈值（k-means / quantile-kmeans / 线性回归 / 理想等距）
+            // 逐组 RS 纠错后交给 tile CRC 裁决
+            for raw in raws {
+                let tile_bytes = match rs.decode_with_len(&raw.payload, payload_len) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        rs_failed += 1;
+                        if first_rs_err.is_none() {
+                            first_rs_err = Some(e.to_string());
+                        }
+                        continue;
+                    }
+                };
+                let (tiles, bad) = Tile::parse_all(&tile_bytes, symbol_wire);
+                let n_tiles = tiles.len();
+                let result = DecodedData {
+                    tiles,
+                    bad_tiles: bad,
+                    gray_hist: raw.gray_hist,
+                    payload_bytes: payload_len,
+                };
+                let better = best
+                    .as_ref()
+                    .map(|b| result.tiles.len() > b.tiles.len())
+                    .unwrap_or(true);
+                if better {
+                    best = Some(result);
+                }
+                if n_tiles > 0 {
+                    return Ok(best.unwrap());
+                }
+            }
+        }
+    }
+    let detail = first_rs_err
+        .map(|e| format!("，首个错误: {}", e))
+        .unwrap_or_default();
     match best {
         Some(b) if !b.tiles.is_empty() => Ok(b),
         Some(b) => Err(OptransError::FrameDecode(format!(
-            "数据帧 0 个有效 tile（坏 CRC {} 个，RS 纠错失败 {} 组）",
-            b.bad_tiles, rs_failed
+            "数据帧 0 个有效 tile（坏 CRC {} 个，RS 纠错失败 {} 组{}）",
+            b.bad_tiles, rs_failed, detail
         ))),
         None => Err(OptransError::FrameDecode(format!(
-            "数据帧解码失败（RS 纠错失败 {} 组）",
-            rs_failed
+            "数据帧解码失败（RS 纠错失败 {} 组{}）",
+            rs_failed, detail
         ))),
     }
 }

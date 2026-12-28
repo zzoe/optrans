@@ -327,6 +327,46 @@ fn large_data_frame_survives_gamma_and_blur() {
 }
 
 #[test]
+fn data_frame_survives_one_pixel_locator_offset() {
+    // 定位中心偏 1px 时 5×5 窗口会采到邻模块：解码端按 ±1px 平移候选
+    // 配合 RS 纠错应能还原 tile。
+    let area = (600u32, 480u32);
+    let params = Params::new(4, 8);
+    let tile = Tile {
+        session_tag: 0x5170,
+        volume_id: 0,
+        source_block: 0,
+        first_symbol: 0,
+        count: 1,
+        symbols: (0..68u8).map(|i| i.wrapping_mul(29)).collect(),
+    };
+    let payload = tile.encode();
+    let pixels = render_data(&payload, 0, area, &params).unwrap();
+    let geo = geometry(area, 4).unwrap();
+    let (fw, fh) = geo.frame_px();
+    let (sw, sh) = (fw as usize * 2, fh as usize * 2);
+    let scaled = scale_bilinear(&pixels, fw as usize, fh as usize, sw, sh);
+    let (cw, ch) = (1400usize, 1100usize);
+    let canvas = compose(&scaled, sw, sh, cw, ch, 70, 90);
+    let locs = locate_frame_all_with_diag(&canvas, cw as i32, ch as i32);
+    let mut ok = false;
+    for (loc, _) in locs.iter().take(8) {
+        let mut shifted = loc.clone();
+        for f in [&mut shifted.tl, &mut shifted.tr, &mut shifted.bl] {
+            f.center_x += 1.0;
+        }
+        if let Ok(d) = decode_data(&canvas, cw as i32, ch as i32, &shifted, 8, 68) {
+            if !d.tiles.is_empty() {
+                assert_eq!(d.tiles[0], tile);
+                ok = true;
+                break;
+            }
+        }
+    }
+    assert!(ok, "定位偏移 1px 时数据帧解码失败");
+}
+
+#[test]
 fn data_frame_tiles_survive_screenshot_noise() {
     let area = (600, 480);
     let params = Params::new(4, 8);
